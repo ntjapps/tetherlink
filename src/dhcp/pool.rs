@@ -1,7 +1,10 @@
 //! Address pool and lease book. Pure logic: no sockets, no clock (callers pass
 //! `now` in unix seconds), so it is fully unit-testable.
 
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv4Addr,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,12 +77,12 @@ impl Pool {
     /// Restore persisted leases, dropping entries that no longer fit the pool
     /// (range changed) or that duplicate a key or an address.
     pub fn restore(&mut self, saved: Vec<Lease>) {
+        let mut keys: HashSet<String> = self.leases.iter().map(|l| l.key.clone()).collect();
+        let mut ips: HashSet<Ipv4Addr> = self.leases.iter().map(|l| l.ip).collect();
         for lease in saved {
-            let clash = self
-                .leases
-                .iter()
-                .any(|l| l.key == lease.key || l.ip == lease.ip);
-            if self.in_range(lease.ip) && !clash {
+            if self.in_range(lease.ip) && !keys.contains(&lease.key) && !ips.contains(&lease.ip) {
+                keys.insert(lease.key.clone());
+                ips.insert(lease.ip);
                 self.leases.push(lease);
             }
         }
@@ -120,24 +123,65 @@ impl Pool {
             .offers
             .iter()
             .any(|(k, o)| o.ip == ip && k != key && o.expires > now);
-        let quarantined = self.quarantine.get(&ip).is_some_and(|&until| until > now);
+        // A quarantine never takes an address away from the client that holds
+        // it: it only keeps other clients off an address that was reported bad.
+        let quarantined = self.quarantine.get(&ip).is_some_and(|&until| until > now)
+            && !self.holds_active_lease(key, ip, now);
         self.in_range(ip) && !leased && !offered && !quarantined
     }
 
-    /// Never-used addresses first, then the longest-expired one.
+    fn holds_active_lease(&self, key: &str, ip: Ipv4Addr, now: u64) -> bool {
+        self.leases
+            .iter()
+            .any(|l| l.key == key && l.ip == ip && l.expires > now)
+    }
+
+    /// Never-used addresses first (lowest first), then the longest-expired
+    /// one. One pass over the range with the used addresses in sets, so the
+    /// cost does not grow with the number of leases times the pool size.
     fn pick_free(&self, key: &str, now: u64) -> Option<Ipv4Addr> {
-        let last_used = |ip: Ipv4Addr| {
+        let mut taken: HashSet<Ipv4Addr> = HashSet::new();
+        taken.extend(
             self.leases
                 .iter()
-                .filter(|l| l.ip == ip)
-                .map(|l| l.expires.saturating_add(1))
-                .max()
-                .unwrap_or(0)
-        };
-        (self.start..=self.end)
-            .map(Ipv4Addr::from)
-            .filter(|&ip| self.is_free_for(ip, key, now))
-            .min_by_key(|&ip| last_used(ip))
+                .filter(|l| l.key != key && l.expires > now)
+                .map(|l| l.ip),
+        );
+        taken.extend(
+            self.offers
+                .iter()
+                .filter(|(k, o)| k.as_str() != key && o.expires > now)
+                .map(|(_, o)| o.ip),
+        );
+        taken.extend(
+            self.quarantine
+                .iter()
+                .filter(|(_, &until)| until > now)
+                .map(|(&ip, _)| ip),
+        );
+        let mut last_used: HashMap<Ipv4Addr, u64> = HashMap::new();
+        for lease in &self.leases {
+            let used = last_used.entry(lease.ip).or_insert(0);
+            *used = (*used).max(lease.expires.saturating_add(1));
+        }
+
+        let mut oldest: Option<(u64, Ipv4Addr)> = None;
+        for ip in (self.start..=self.end).map(Ipv4Addr::from) {
+            if !self.in_range(ip) || taken.contains(&ip) {
+                continue;
+            }
+            let Some(&used) = last_used.get(&ip) else {
+                return Some(ip);
+            };
+            let better = match oldest {
+                Some((best, _)) => used < best,
+                None => true,
+            };
+            if better {
+                oldest = Some((used, ip));
+            }
+        }
+        oldest.map(|(_, ip)| ip)
     }
 
     /// Choose an address to OFFER and hold it briefly. Preference: the
@@ -223,8 +267,19 @@ impl Pool {
         }
     }
 
-    /// DHCPDECLINE: the client found `ip` already in use on the network.
-    pub fn decline(&mut self, key: &str, ip: Ipv4Addr, now: u64) {
+    /// DHCPDECLINE: the client found `ip` already in use on the network. Only
+    /// the address the client itself currently holds (its active lease or
+    /// pending offer) is quarantined; a decline for anything else is ignored,
+    /// so one client cannot take another client's address out of service.
+    /// Returns whether the address was quarantined.
+    pub fn decline(&mut self, key: &str, ip: Ipv4Addr, now: u64) -> bool {
+        let offered = self
+            .offers
+            .get(key)
+            .is_some_and(|o| o.ip == ip && o.expires > now);
+        if !offered && !self.holds_active_lease(key, ip, now) {
+            return false;
+        }
         self.offers.remove(key);
         let before = self.leases.len();
         self.leases.retain(|l| !(l.key == key && l.ip == ip));
@@ -232,6 +287,30 @@ impl Pool {
             self.dirty = true;
         }
         self.quarantine.insert(ip, now + DECLINE_QUARANTINE_SECS);
+        true
+    }
+
+    /// Take everything away from a client that is no longer permitted: its
+    /// pending offer and every active lease for its key or hardware address.
+    /// Returns whether a lease was released.
+    pub fn revoke(&mut self, key: &str, mac: Mac, now: u64) -> bool {
+        self.offers.remove(key);
+        let mut released = false;
+        for lease in &mut self.leases {
+            if (lease.key == key || lease.mac == mac) && lease.expires > now {
+                lease.expires = now;
+                released = true;
+            }
+        }
+        if released {
+            self.dirty = true;
+        }
+        released
+    }
+
+    /// Persisting the leases failed: make sure the next save is attempted.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 }
 
@@ -453,7 +532,9 @@ mod tests {
         let mut p = pool(10, 20);
         let addr = grant(&mut p, 1, NOW);
         p.offer(&key(2), None, NOW).unwrap();
-        p.decline(&key(3), ip(15), NOW);
+        grant(&mut p, 3, NOW);
+        let held = p.leases().iter().find(|l| l.key == key(3)).unwrap().ip;
+        assert!(p.decline(&key(3), held, NOW));
         p.take_dirty();
         p.purge(NOW + 3600 + 10);
         assert_eq!(p.leases().len(), 1, "recently expired lease is kept");
@@ -472,5 +553,135 @@ mod tests {
         assert_eq!(all, vec![ip(10), ip(11)]);
         all = active(&p, NOW + 3600 + 1).iter().map(|l| l.ip).collect();
         assert_eq!(all, vec![ip(11)]);
+    }
+
+    #[test]
+    fn decline_of_an_address_the_client_does_not_hold_is_ignored() {
+        let mut p = pool(10, 12);
+        let victim = grant(&mut p, 1, NOW);
+        p.take_dirty();
+        // Client 2 holds nothing and "declines" client 1's address.
+        assert!(!p.decline(&key(2), victim, NOW + 1));
+        // Nor does an unrelated address in the pool get quarantined.
+        assert!(!p.decline(&key(2), ip(12), NOW + 1));
+        assert!(!p.take_dirty());
+        assert_eq!(active(&p, NOW + 1).len(), 1);
+        assert_eq!(p.offer(&key(2), None, NOW + 2), Some(ip(11)));
+        assert_eq!(p.offer(&key(3), Some(ip(12)), NOW + 2), Some(ip(12)));
+        // The real owner still renews without trouble.
+        let bound = p.ack(&key(1), mac(1), victim, None, NOW + 3).unwrap();
+        assert!(!bound.is_new);
+    }
+
+    #[test]
+    fn decline_of_the_pending_offer_is_honoured() {
+        let mut p = pool(10, 11);
+        let offered = p.offer(&key(1), None, NOW).unwrap();
+        assert!(p.decline(&key(1), offered, NOW + 1));
+        assert_eq!(p.offer(&key(2), None, NOW + 2), Some(ip(11)));
+        assert_eq!(p.offer(&key(3), None, NOW + 2), None);
+    }
+
+    #[test]
+    fn decline_of_an_expired_lease_is_ignored() {
+        let mut p = pool(10, 11);
+        let addr = grant(&mut p, 1, NOW);
+        assert!(!p.decline(&key(1), addr, NOW + 3601));
+        assert_eq!(p.offer(&key(2), Some(addr), NOW + 3601), Some(addr));
+    }
+
+    #[test]
+    fn quarantine_never_denies_the_current_lease_owner() {
+        let mut p = pool(10, 12);
+        let addr = grant(&mut p, 1, NOW);
+        p.quarantine.insert(addr, NOW + DECLINE_QUARANTINE_SECS);
+        // Renewal and re-offer for the owner still work...
+        assert!(p.ack(&key(1), mac(1), addr, None, NOW + 10).is_some());
+        assert_eq!(p.offer(&key(1), None, NOW + 11), Some(addr));
+        // ...while everyone else is kept off the address.
+        assert_ne!(p.offer(&key(2), Some(addr), NOW + 11), Some(addr));
+        assert!(p.ack(&key(2), mac(2), addr, None, NOW + 11).is_none());
+    }
+
+    #[test]
+    fn revoke_releases_leases_by_key_or_mac_and_drops_the_offer() {
+        let mut p = pool(10, 12);
+        let addr = grant(&mut p, 1, NOW);
+        p.offer(&key(2), None, NOW).unwrap();
+        p.take_dirty();
+        assert!(p.revoke(&key(1), mac(1), NOW + 1));
+        assert!(p.take_dirty());
+        assert!(active(&p, NOW + 1).is_empty());
+        assert!(
+            !p.revoke(&key(1), mac(1), NOW + 2),
+            "nothing left to release"
+        );
+        assert!(!p.revoke(&key(2), mac(2), NOW + 2));
+        // The dropped offer and the released address are usable by others
+        // (never-used addresses come first).
+        assert_eq!(p.offer(&key(3), None, NOW + 3), Some(ip(11)));
+        assert_eq!(p.offer(&key(4), None, NOW + 3), Some(ip(12)));
+        assert_eq!(p.offer(&key(5), None, NOW + 3), Some(addr));
+    }
+
+    #[test]
+    fn mark_dirty_requests_another_save() {
+        let mut p = pool(10, 12);
+        assert!(!p.take_dirty());
+        p.mark_dirty();
+        assert!(p.take_dirty());
+    }
+
+    #[test]
+    fn pick_free_prefers_never_used_then_longest_expired() {
+        let mut p = pool(10, 13);
+        grant(&mut p, 1, NOW); // .10
+        grant(&mut p, 2, NOW + 100); // .11
+        grant(&mut p, 3, NOW + 50); // .12
+        let later = NOW + 4000;
+        // .13 was never used.
+        assert_eq!(p.offer(&key(9), None, later), Some(ip(13)));
+        p.drop_offer(&key(9));
+        grant(&mut p, 4, later); // takes .13; the rest have expired
+                                 // Longest expired is .10 (client 1's lease ended first).
+        assert_eq!(p.offer(&key(9), None, later + 1), Some(ip(10)));
+    }
+
+    #[test]
+    fn pick_free_skips_leased_offered_and_quarantined_addresses() {
+        let mut p = pool(10, 14);
+        grant(&mut p, 1, NOW); // .10 leased
+        p.offer(&key(2), None, NOW).unwrap(); // .11 offered
+        let held = grant(&mut p, 3, NOW); // .12
+        assert!(p.decline(&key(3), held, NOW)); // .12 quarantined
+        assert_eq!(p.offer(&key(4), None, NOW), Some(ip(13)));
+        assert_eq!(p.offer(&key(5), None, NOW), Some(ip(14)));
+        assert_eq!(p.offer(&key(6), None, NOW), None);
+    }
+
+    #[test]
+    fn pick_free_handles_the_largest_pool_with_many_leases() {
+        let first = u32::from(Ipv4Addr::new(10, 0, 0, 10));
+        let mut p = Pool::new(
+            Ipv4Addr::from(first),
+            Ipv4Addr::from(first + 4095),
+            Ipv4Addr::new(10, 0, 0, 1),
+            1,
+        );
+        let leases: Vec<Lease> = (0..4000u32)
+            .map(|n| Lease {
+                key: format!("k{n}"),
+                mac: Mac([2, 0, 0, 0, (n >> 8) as u8, n as u8]),
+                ip: Ipv4Addr::from(first + n),
+                hostname: None,
+                expires: NOW + 100,
+            })
+            .collect();
+        p.restore(leases);
+        assert_eq!(p.leases().len(), 4000);
+        assert_eq!(
+            p.offer("new", None, NOW),
+            Some(Ipv4Addr::from(first + 4000))
+        );
     }
 }

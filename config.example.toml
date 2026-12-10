@@ -1,14 +1,15 @@
-# Copy to tetherlink.toml next to the executable and edit.
+# Copy to tetherlink.toml next to the executable and edit. Without --config,
+# tetherlink reads tetherlink.toml from the folder that holds the executable.
 # tetherlink.toml is git-ignored: keep real network names and passwords out of the repo.
 
 [hotspot]
 ssid = "tetherlink"
-passphrase = "change-me-please"   # WPA2, 8-63 characters
+passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters
 
 [network]
 subnet = "192.168.137.0/24"       # CIDR, prefix /8 to /30; the gateway is the first host (.1)
 dhcp_range_start = "192.168.137.10"   # must lie inside the subnet and exclude the gateway
-dhcp_range_end = "192.168.137.250"
+dhcp_range_end = "192.168.137.250"    # at most 4096 addresses from start to end
 lease_hours = 12
 
 [udp]
@@ -18,5 +19,7 @@ idle_timeout_secs = 60
 [clients]
 # MAC addresses, aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff, any case.
 # An empty allow list means "allow everyone not blocked"; block always wins.
+# Enforced by the DHCP server only: blocked devices get no address, but a device
+# with the hotspot password can still join and set a static address.
 allow = []
 block = []

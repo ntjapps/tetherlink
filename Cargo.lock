@@ -753,11 +753,13 @@ dependencies = [
  "dhcproto",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "windows",
+ "windows-future",
 ]
 
 [[package]]

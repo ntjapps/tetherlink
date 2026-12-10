@@ -26,15 +26,23 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+# Not a direct API: its default `std` feature (which `windows` leaves off) is
+# what lets WinRT async operations be awaited.
+windows-future = "0.2"
 windows = { version = "0.61", features = [
+    "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Foundation",
     "Security_Credentials",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinSock",
+    "Win32_System_Com",
     "Win32_System_Services",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
 ] }

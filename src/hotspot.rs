@@ -2,9 +2,17 @@
 //! mode, which makes Windows broadcast an ordinary WPA2 network that any
 //! device can join with the SSID and passphrase.
 //!
-//! No `WiFiDirectConnectionListener` is used: legacy-mode clients are
-//! authenticated by the Wi-Fi stack itself and never go through the Wi-Fi
-//! Direct connection-request flow that the listener exists for.
+//! Like Microsoft's legacy access point sample, a `WiFiDirectConnectionListener`
+//! is created once the publisher has started, and each connection request is
+//! answered with `WiFiDirectDevice::FromIdAsync`; the devices are kept open for
+//! as long as the access point runs. Legacy-mode clients are authenticated by
+//! the Wi-Fi stack itself, so the listener may never fire for them, but it is
+//! what the platform expects of a Wi-Fi Direct group owner.
+//!
+//! A `Hotspot` is one publisher. When Windows aborts or stops it the whole
+//! object is dropped and a fresh one is created (the sample never starts the
+//! same publisher twice); the caller owns that restart policy, see
+//! `RestartPolicy`.
 //!
 //! Windows runs no DHCP server for this network (that is Internet Connection
 //! Sharing's job, which we avoid); tetherlink's own DHCP server does it.
@@ -15,6 +23,8 @@ use std::time::Duration;
 const MAX_RESTARTS: u32 = 5;
 const BACKOFF_BASE: Duration = Duration::from_secs(2);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// A session that stays up this long counts as healthy again.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// Restart backoff for the watchdog: 2s, 4s, 8s, 16s, 30s, then give up.
 #[derive(Debug, Default)]
@@ -30,6 +40,14 @@ impl RestartPolicy {
     /// The publisher has been healthy for a while: forget earlier failures.
     pub fn reset(&mut self) {
         self.attempts = 0;
+    }
+
+    /// A session just ended after running for `ran_for`: a long enough run
+    /// wipes the failure count.
+    pub fn session_ended(&mut self, ran_for: Duration) {
+        if ran_for >= STABLE_AFTER {
+            self.reset();
+        }
     }
 
     pub fn attempts(&self) -> u32 {
@@ -58,50 +76,45 @@ pub use other::Hotspot;
 #[cfg(windows)]
 mod win {
     use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-        time::{Duration, Instant},
+        sync::{Arc, Mutex, PoisonError},
+        time::Duration,
     };
 
-    use anyhow::{anyhow, bail, Context, Result};
-    use tokio::{
-        sync::{mpsc, oneshot},
-        task::JoinHandle,
-        time::{sleep, timeout},
-    };
-    use tracing::{info, warn};
+    use anyhow::{bail, Context, Result};
+    use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+    use tracing::{debug, info, warn};
     use windows::{
         core::HSTRING,
         Devices::WiFiDirect::{
             WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
             WiFiDirectAdvertisementPublisherStatus,
-            WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectError,
+            WiFiDirectAdvertisementPublisherStatusChangedEventArgs, WiFiDirectConnectionListener,
+            WiFiDirectConnectionRequest, WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
+            WiFiDirectError,
         },
         Foundation::TypedEventHandler,
         Security::Credentials::PasswordCredential,
         Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
     };
 
-    use super::RestartPolicy;
-
     type StatusEvent = (WiFiDirectAdvertisementPublisherStatus, WiFiDirectError);
 
     const START_TIMEOUT: Duration = Duration::from_secs(15);
-    /// A publisher that stays up this long counts as healthy again.
-    const STABLE_AFTER: Duration = Duration::from_secs(60);
+    /// How long a connection request may take to turn into a device.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// One started publisher plus its connection listener. Dropping it stops
+    /// the access point.
     pub struct Hotspot {
         publisher: WiFiDirectAdvertisementPublisher,
-        token: i64,
-        stopping: Arc<AtomicBool>,
-        watchdog: JoinHandle<()>,
-        gave_up: oneshot::Receiver<String>,
+        status_token: i64,
+        status: mpsc::UnboundedReceiver<StatusEvent>,
+        connections: Option<ConnectionWatch>,
     }
 
     impl Hotspot {
-        /// Start advertising and wait until Windows reports the AP is up.
+        /// Create a new publisher, start advertising and wait until Windows
+        /// reports the access point is up.
         pub async fn start(ssid: &str, passphrase: &str) -> Result<Self> {
             // WinRT needs the thread to be in the multithreaded apartment. An
             // error just means COM was already initialised, which is fine.
@@ -137,9 +150,10 @@ mod win {
             });
             let token = publisher.StatusChanged(&handler)?;
 
-            publisher
-                .Start()
-                .context("starting the Wi-Fi Direct publisher")?;
+            if let Err(e) = publisher.Start() {
+                let _ = publisher.RemoveStatusChanged(token);
+                return Err(e).context("starting the Wi-Fi Direct publisher");
+            }
             if let Err(e) = wait_until_started(&publisher, &mut rx).await {
                 let _ = publisher.RemoveStatusChanged(token);
                 let _ = publisher.Stop();
@@ -147,42 +161,131 @@ mod win {
             }
             info!(ssid, "hotspot is up");
 
-            let stopping = Arc::new(AtomicBool::new(false));
-            let (gave_up_tx, gave_up) = oneshot::channel();
-            let watchdog = tokio::spawn(watchdog(
-                publisher.clone(),
-                rx,
-                Arc::clone(&stopping),
-                gave_up_tx,
-            ));
+            let connections = match ConnectionWatch::start() {
+                Ok(watch) => Some(watch),
+                Err(e) => {
+                    warn!("not listening for Wi-Fi Direct connection requests: {e:#}");
+                    None
+                }
+            };
             Ok(Self {
                 publisher,
-                token,
-                stopping,
-                watchdog,
-                gave_up,
+                status_token: token,
+                status: rx,
+                connections,
             })
         }
 
-        /// Completes only if the watchdog gives up restarting the access point.
-        pub async fn failed(&mut self) -> anyhow::Error {
-            match (&mut self.gave_up).await {
-                Ok(reason) => anyhow!(reason),
-                Err(_) => std::future::pending().await,
+        /// Completes when Windows stops or aborts the access point, with the
+        /// reason. The caller drops this hotspot and builds a new one.
+        pub async fn down(&mut self) -> anyhow::Error {
+            while let Some((status, error)) = self.status.recv().await {
+                match status {
+                    WiFiDirectAdvertisementPublisherStatus::Aborted
+                    | WiFiDirectAdvertisementPublisherStatus::Stopped => {
+                        return anyhow::anyhow!(
+                            "the hotspot went down ({}): {}",
+                            status_name(status),
+                            error_text(error)
+                        );
+                    }
+                    other => info!(status = status_name(other), "hotspot status"),
+                }
             }
+            anyhow::anyhow!("the hotspot status channel closed unexpectedly")
         }
     }
 
     impl Drop for Hotspot {
         fn drop(&mut self) {
-            self.stopping.store(true, Ordering::SeqCst);
-            self.watchdog.abort();
-            let _ = self.publisher.RemoveStatusChanged(self.token);
-            match self.publisher.Stop() {
-                Ok(()) => info!("hotspot stopped"),
-                Err(e) => warn!("stopping the hotspot failed: {e}"),
+            // Close the connection side first, then stop advertising.
+            self.connections.take();
+            let _ = self.publisher.RemoveStatusChanged(self.status_token);
+            match self.publisher.Status() {
+                Ok(WiFiDirectAdvertisementPublisherStatus::Started) => {
+                    match self.publisher.Stop() {
+                        Ok(()) => info!("hotspot stopped"),
+                        Err(e) => warn!("stopping the hotspot failed: {e}"),
+                    }
+                }
+                _ => debug!("hotspot was already down"),
             }
         }
+    }
+
+    /// Answers Wi-Fi Direct connection requests and keeps the resulting
+    /// devices open until it is dropped.
+    struct ConnectionWatch {
+        listener: WiFiDirectConnectionListener,
+        token: i64,
+        task: JoinHandle<()>,
+        devices: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    }
+
+    impl ConnectionWatch {
+        fn start() -> Result<Self> {
+            let listener = WiFiDirectConnectionListener::new()?;
+            let (tx, rx) = mpsc::unbounded_channel::<WiFiDirectConnectionRequest>();
+            // The callback only hands the request over; the work happens on
+            // the task below, never inside the WinRT callback.
+            let handler = TypedEventHandler::<
+                WiFiDirectConnectionListener,
+                WiFiDirectConnectionRequestedEventArgs,
+            >::new(move |_sender, args| {
+                if let Some(args) = args.as_ref() {
+                    let _ = tx.send(args.GetConnectionRequest()?);
+                }
+                Ok(())
+            });
+            let token = listener.ConnectionRequested(&handler)?;
+            let devices = Arc::new(Mutex::new(Vec::new()));
+            let task = tokio::spawn(accept_connections(rx, Arc::clone(&devices)));
+            info!("listening for Wi-Fi Direct connection requests");
+            Ok(Self {
+                listener,
+                token,
+                task,
+                devices,
+            })
+        }
+    }
+
+    impl Drop for ConnectionWatch {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = self.listener.RemoveConnectionRequested(self.token);
+            let devices =
+                std::mem::take(&mut *self.devices.lock().unwrap_or_else(PoisonError::into_inner));
+            for device in devices {
+                let _ = device.Close();
+            }
+        }
+    }
+
+    async fn accept_connections(
+        mut requests: mpsc::UnboundedReceiver<WiFiDirectConnectionRequest>,
+        devices: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    ) {
+        while let Some(request) = requests.recv().await {
+            match connect(&request).await {
+                Ok(device) => {
+                    info!("Wi-Fi Direct device connected");
+                    devices
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(device);
+                }
+                Err(e) => warn!("Wi-Fi Direct connection request failed: {e:#}"),
+            }
+        }
+    }
+
+    async fn connect(request: &WiFiDirectConnectionRequest) -> Result<WiFiDirectDevice> {
+        let id = request.DeviceInformation()?.Id()?;
+        let device = timeout(CONNECT_TIMEOUT, WiFiDirectDevice::FromIdAsync(&id)?)
+            .await
+            .context("timed out waiting for the device")??;
+        Ok(device)
     }
 
     fn status_name(status: WiFiDirectAdvertisementPublisherStatus) -> &'static str {
@@ -234,75 +337,6 @@ mod win {
             }
         }
     }
-
-    /// Restart the publisher whenever Windows stops or aborts it behind our back.
-    async fn watchdog(
-        publisher: WiFiDirectAdvertisementPublisher,
-        mut rx: mpsc::UnboundedReceiver<StatusEvent>,
-        stopping: Arc<AtomicBool>,
-        gave_up: oneshot::Sender<String>,
-    ) {
-        let mut policy = RestartPolicy::new();
-        let mut started_at = Some(Instant::now());
-        while let Some((status, error)) = rx.recv().await {
-            if stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            match status {
-                WiFiDirectAdvertisementPublisherStatus::Started => {
-                    info!("hotspot started");
-                    started_at = Some(Instant::now());
-                }
-                WiFiDirectAdvertisementPublisherStatus::Aborted
-                | WiFiDirectAdvertisementPublisherStatus::Stopped => {
-                    warn!(
-                        status = status_name(status),
-                        "hotspot went down unexpectedly: {}",
-                        error_text(error)
-                    );
-                    if started_at.is_some_and(|t| t.elapsed() >= STABLE_AFTER) {
-                        policy.reset();
-                    }
-                    started_at = None;
-                    if !restart(&publisher, &mut policy, &stopping).await {
-                        let reason = format!(
-                            "the hotspot could not be restarted after {} attempts; last error: {}",
-                            policy.attempts(),
-                            error_text(error)
-                        );
-                        let _ = gave_up.send(reason);
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Returns false once the policy says to stop trying.
-    async fn restart(
-        publisher: &WiFiDirectAdvertisementPublisher,
-        policy: &mut RestartPolicy,
-        stopping: &AtomicBool,
-    ) -> bool {
-        loop {
-            let Some(delay) = policy.next_delay() else {
-                return false;
-            };
-            warn!(
-                attempt = policy.attempts(),
-                "restarting the hotspot in {delay:?}"
-            );
-            sleep(delay).await;
-            if stopping.load(Ordering::SeqCst) {
-                return true;
-            }
-            match publisher.Start() {
-                Ok(()) => return true,
-                Err(e) => warn!("restarting the hotspot failed: {e}"),
-            }
-        }
-    }
 }
 
 #[cfg(not(windows))]
@@ -317,7 +351,7 @@ mod other {
             bail!("tetherlink runs on Windows only")
         }
 
-        pub async fn failed(&mut self) -> anyhow::Error {
+        pub async fn down(&mut self) -> anyhow::Error {
             match *self {}
         }
     }
@@ -336,6 +370,17 @@ mod tests {
         assert_eq!(secs, vec![2, 4, 8, 16, 30]);
         assert_eq!(p.attempts(), MAX_RESTARTS);
         assert_eq!(p.next_delay(), None);
+    }
+
+    #[test]
+    fn only_a_stable_session_resets_the_budget() {
+        let mut p = RestartPolicy::new();
+        p.next_delay();
+        p.next_delay();
+        p.session_ended(STABLE_AFTER - Duration::from_secs(1));
+        assert_eq!(p.attempts(), 2);
+        p.session_ended(STABLE_AFTER);
+        assert_eq!(p.attempts(), 0);
     }
 
     #[test]

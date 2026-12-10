@@ -80,6 +80,9 @@ pub struct Clients {
     pub block: Vec<String>,
 }
 
+/// Largest DHCP range accepted; the pool is searched linearly.
+pub const MAX_POOL_SIZE: u32 = 4096;
+
 /// An IPv4 subnet in CIDR form, e.g. `192.168.137.0/24`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Subnet {
@@ -136,6 +139,13 @@ impl Subnet {
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         u32::from(ip) & Self::mask_bits(self.prefix) == self.network
     }
+
+    /// True if this subnet and the subnet of `addr/prefix` share addresses.
+    pub fn overlaps(&self, addr: Ipv4Addr, prefix: u8) -> bool {
+        let shorter = self.prefix.min(prefix.min(32));
+        let mask = u32::MAX.checked_shl(32 - u32::from(shorter)).unwrap_or(0);
+        u32::from(addr) & mask == self.network & mask
+    }
 }
 
 impl std::fmt::Display for Subnet {
@@ -170,6 +180,31 @@ fn parse_macs(field: &str, items: &[String]) -> Result<Vec<Mac>> {
         .collect()
 }
 
+/// WPA2 passphrases are printable ASCII (space to tilde).
+fn is_wpa_passphrase_byte(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+/// A parse error as `message (line L, column C)`. The TOML error's own
+/// rendering quotes the offending source line, which may be the passphrase,
+/// so it is never used; messages about a line that mentions the passphrase
+/// are replaced too, as type errors quote the value they rejected.
+fn describe_parse_error(text: &str, error: &toml::de::Error) -> String {
+    let Some(span) = error.span() else {
+        return error.message().to_owned();
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    let source_line = text.lines().nth(line - 1).unwrap_or("");
+    let message = if source_line.to_lowercase().contains("passphrase") {
+        "invalid passphrase entry (value not shown)"
+    } else {
+        error.message()
+    };
+    format!("{message} (line {line}, column {column})")
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -178,7 +213,8 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(text).context("parsing config")?;
+        let cfg: Config = toml::from_str(text)
+            .map_err(|e| anyhow!("parsing config: {}", describe_parse_error(text, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -188,9 +224,10 @@ impl Config {
         if ssid_len == 0 || ssid_len > 32 {
             bail!("hotspot.ssid must be 1-32 bytes");
         }
-        let pass_len = self.hotspot.passphrase.len();
-        if !(8..=63).contains(&pass_len) {
-            bail!("hotspot.passphrase must be 8-63 characters (WPA2)");
+        let passphrase = &self.hotspot.passphrase;
+        if !(8..=63).contains(&passphrase.len()) || !passphrase.bytes().all(is_wpa_passphrase_byte)
+        {
+            bail!("hotspot.passphrase must be 8-63 printable ASCII characters (WPA2)");
         }
         self.validate_network()?;
         self.clients.allow_macs()?;
@@ -209,6 +246,13 @@ impl Config {
             if !subnet.contains(ip) || ip == subnet.network() || ip == subnet.broadcast() {
                 bail!("network.{name} {ip} is not a host address inside {subnet}");
             }
+        }
+        let size = u32::from(end) - u32::from(start) + 1;
+        if size > MAX_POOL_SIZE {
+            bail!(
+                "network.dhcp_range has {size} addresses, at most {MAX_POOL_SIZE} are supported: \
+                 narrow dhcp_range_start/dhcp_range_end"
+            );
         }
         let gateway = subnet.gateway();
         if (u32::from(start)..=u32::from(end)).contains(&u32::from(gateway)) {
@@ -256,6 +300,87 @@ mod tests {
              dhcp_range_end = \"{end}\"\nlease_hours = 12\n"
         ));
         Config::parse(&text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn passphrase_must_be_printable_ascii_of_valid_length() {
+        let with =
+            |p: &str| Config::parse(&format!("[hotspot]\nssid = \"x\"\npassphrase = \"{p}\"\n"));
+        assert!(with("12345678").is_ok());
+        assert!(with(&"a".repeat(63)).is_ok());
+        assert!(with("pass word ~!").is_ok());
+        assert!(with("1234567").is_err());
+        assert!(with(&"a".repeat(64)).is_err());
+        // 8 bytes but not ASCII, and a control character (TOML \t escape).
+        assert!(with("p\u{e4}ssw\u{f6}r").is_err());
+        assert!(with("abcd\\tefgh").is_err());
+        let err = with("p\u{e4}ssw\u{f6}rd1").unwrap_err().to_string();
+        assert!(err.contains("printable ASCII"), "{err}");
+        assert!(!err.contains("ssw"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_the_passphrase_line() {
+        for bad in [
+            // Wrong type: serde's message quotes the value.
+            "[hotspot]\nssid = \"x\"\npassphrase = 987654321\n",
+            // Unterminated string.
+            "[hotspot]\nssid = \"x\"\npassphrase = \"hunter2hunter2\n",
+            // Syntax error after the value.
+            "[hotspot]\nssid = \"x\"\npassphrase = \"hunter2hunter2\" extra\n",
+            "[hotspot]\nssid = \"x\"\npassphrase = hunter2hunter2\n",
+        ] {
+            let err = format!("{:#}", Config::parse(bad).unwrap_err());
+            assert!(err.contains("line 3"), "{err}");
+            assert!(err.contains("column"), "{err}");
+            for secret in ["987654321", "hunter2hunter2", "hunter2"] {
+                assert!(!err.contains(secret), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_parse_errors_report_message_and_position() {
+        let err = Config::parse("[hotspot]\nssid = \"x\"\npassphrase = \"12345678\"\nbogus = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("line 4"), "{err}");
+        assert!(!err.contains("12345678"), "{err}");
+    }
+
+    fn network_ok(subnet: &str, start: &str, end: &str) -> bool {
+        let text = with_network(&format!(
+            "[network]\nsubnet = \"{subnet}\"\ndhcp_range_start = \"{start}\"\n\
+             dhcp_range_end = \"{end}\"\nlease_hours = 12\n"
+        ));
+        Config::parse(&text).is_ok()
+    }
+
+    #[test]
+    fn dhcp_pool_size_is_capped() {
+        let ok = network_ok("10.0.0.0/8", "10.0.0.10", "10.0.16.9");
+        assert!(ok, "4096 addresses are accepted");
+        let err = network_err("10.0.0.0/8", "10.0.0.10", "10.0.16.10");
+        assert!(err.contains("4096"), "{err}");
+        assert!(err.contains("4097"), "{err}");
+        let err = network_err("10.0.0.0/8", "10.0.0.2", "10.255.255.254");
+        assert!(err.contains("at most 4096"), "{err}");
+    }
+
+    #[test]
+    fn subnet_overlap() {
+        let s = Subnet::parse("192.168.137.0/24").unwrap();
+        assert!(s.overlaps(Ipv4Addr::new(192, 168, 137, 77), 24));
+        assert!(s.overlaps(Ipv4Addr::new(192, 168, 0, 5), 16));
+        assert!(s.overlaps(Ipv4Addr::new(192, 168, 137, 128), 25));
+        assert!(!s.overlaps(Ipv4Addr::new(10, 1, 1, 1), 8));
+        assert!(!s.overlaps(Ipv4Addr::new(192, 168, 138, 5), 24));
+        assert!(!s.overlaps(Ipv4Addr::new(169, 254, 3, 4), 16));
+        assert!(s.overlaps(Ipv4Addr::new(192, 168, 137, 1), 32));
+        let wide = Subnet::parse("10.0.0.0/8").unwrap();
+        assert!(wide.overlaps(Ipv4Addr::new(10, 200, 1, 1), 24));
+        assert!(wide.overlaps(Ipv4Addr::new(10, 0, 0, 1), 0));
     }
 
     #[test]
