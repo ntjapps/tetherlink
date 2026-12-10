@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::mac::Mac;
 
 pub use pool::{Lease, Pool};
-pub use server::{bind, run, save_if_changed, Engine, Params};
+pub use server::{bind, run, save_if_changed, Engine, Params, PortInUse};
 
 /// File name of the persisted leases, stored next to the config file.
 pub const LEASE_FILE: &str = "tetherlink-leases.json";
