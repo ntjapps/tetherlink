@@ -50,7 +50,9 @@ pub struct Udp {
 
 impl Default for Udp {
     fn default() -> Self {
-        Self { idle_timeout_secs: 60 }
+        Self {
+            idle_timeout_secs: 60,
+        }
     }
 }
 
