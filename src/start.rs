@@ -1,15 +1,19 @@
 //! `tetherlink start`: bring up the hotspot, give its adapter the gateway
-//! address and serve DHCP until Ctrl+C.
+//! address and relay its clients' traffic until Ctrl+C.
 //!
 //! The work is split into sessions. A session is everything that depends on
-//! one running access point: the publisher, the address on its adapter, the
-//! firewall rule and the DHCP socket. When Windows takes the access point away
-//! or the DHCP socket dies, the session is torn down completely and a new one
-//! is built after a backoff. The lease book outlives sessions.
+//! one running access point: the publisher, the address on its adapter and the
+//! packet capture with the relay. When Windows takes the access point away or
+//! the capture dies, the session is torn down completely (capture first, then
+//! the relay's tasks, then the address, then the access point) and a new one is
+//! built after a backoff. The lease book outlives sessions.
 
 use std::{
+    collections::HashSet,
     convert::Infallible,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,11 +22,13 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
 use crate::{
-    config::{Config, Subnet},
+    config::{Config, DhcpMode, Subnet},
     dhcp::{self, ClientFilter, Engine, Params, Pool},
-    firewall,
+    divert,
+    dns::{self, Dns},
     hotspot::{Hotspot, RestartPolicy},
     netif,
+    relay::{Relay, RelayConfig},
 };
 
 /// How long to wait for the hotspot's virtual adapter to come up.
@@ -49,11 +55,24 @@ async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
     let subnet = cfg.network.subnet()?;
     let mut engine = build_engine(cfg, subnet, &lease_path)?;
 
-    if netif::ics_service_running() {
-        warn!(
-            "the Internet Connection Sharing service is running; if it serves DHCP on the \
-             hotspot, tetherlink leaves addressing to it"
-        );
+    match cfg.dhcp.mode {
+        DhcpMode::Tetherlink => {
+            if netif::ics_service_running() {
+                info!(
+                    "the Internet Connection Sharing service is running; tetherlink answers \
+                     DHCP itself, the requests are captured before the service sees them"
+                );
+            }
+        }
+        DhcpMode::Windows => {
+            info!("dhcp.mode is \"windows\": addressing is left to Windows");
+            if !cfg.clients.allow.is_empty() || !cfg.clients.block.is_empty() {
+                warn!(
+                    "clients.allow and clients.block are not enforced with dhcp.mode = \
+                     \"windows\": tetherlink never sees the DHCP requests"
+                );
+            }
+        }
     }
 
     let outcome = tokio::select! {
@@ -154,51 +173,60 @@ async fn session(
     // Removes the address again when the session ends.
     let _address = netif::assign_address(&adapter, gateway, subnet.prefix)?;
 
-    let socket = match dhcp::bind(gateway).await {
-        Ok(socket) => Some(socket),
-        Err(e) if e.downcast_ref::<dhcp::PortInUse>().is_some() => {
-            warn!(
-                "{e:#}; Windows is already giving out addresses on this hotspot, so \
-                 tetherlink leaves DHCP to it (the client list and allow/block need \
-                 tetherlink's own DHCP, which comes with packet capture)"
-            );
-            None
-        }
-        Err(e) => return Err(e),
-    };
-
-    // Removed again when the session ends. Without it the firewall may drop
-    // the clients' DHCP broadcasts, so a failure is worth a warning only: the
-    // server still runs where a rule already exists or the firewall is off.
-    let _firewall = match &socket {
-        Some(_) => match firewall::allow_dhcp() {
-            Ok(rule) => Some(rule),
-            Err(e) => {
-                warn!("could not add the firewall rule for DHCP: {e:#}");
-                None
-            }
+    let own_addrs = own_addresses(&netif::list_adapters()?, &adapter);
+    let filter = divert::capture_filter(adapter.if_index, subnet, cfg.dhcp.mode);
+    let (wire, capture) = divert::open(&filter)?;
+    let dns = Arc::new(Dns::new({
+        let hotspot_if = adapter.if_index;
+        move || dns::system_servers(hotspot_if, gateway)
+    }));
+    info!(
+        servers = %dns.servers().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+        "DNS servers clients' queries are forwarded to"
+    );
+    // Declared last, so it is dropped first; it stops the capture before
+    // anything else is torn down.
+    let mut relay = Relay::new(
+        wire,
+        Some(capture),
+        RelayConfig {
+            gateway,
+            subnet,
+            dhcp: cfg.dhcp.mode,
+            udp_idle: Duration::from_secs(cfg.udp.idle_timeout_secs),
+            own_addrs,
         },
-        None => None,
-    };
+        dns,
+    )?;
 
-    match &socket {
-        Some(_) => info!(
+    match cfg.dhcp.mode {
+        DhcpMode::Tetherlink => info!(
             %gateway,
             first = %cfg.network.dhcp_range_start,
             last = %cfg.network.dhcp_range_end,
-            "DHCP server listening, press Ctrl+C to stop"
+            "relay running with tetherlink DHCP, press Ctrl+C to stop"
         ),
-        None => info!(%gateway, "hotspot ready, press Ctrl+C to stop"),
+        DhcpMode::Windows => info!(%gateway, "relay running, press Ctrl+C to stop"),
     }
     *up = true;
 
-    match &socket {
-        Some(socket) => tokio::select! {
-            result = dhcp::run(socket, engine, lease_path) => result,
-            error = hotspot.down() => Err(error),
-        },
-        None => Err(hotspot.down().await),
+    tokio::select! {
+        result = relay.run(engine, lease_path) => result,
+        error = hotspot.down() => Err(error),
     }
+}
+
+/// Addresses of this PC's network interfaces other than the hotspot's: clients
+/// are not relayed to them.
+fn own_addresses(
+    adapters: &[netif::AdapterInfo],
+    hotspot: &netif::AdapterInfo,
+) -> HashSet<Ipv4Addr> {
+    adapters
+        .iter()
+        .filter(|a| a.luid != hotspot.luid)
+        .flat_map(|a| a.ipv4.iter().map(|(addr, _)| *addr))
+        .collect()
 }
 
 /// Everything that asks the process to stop.
@@ -245,5 +273,34 @@ impl Shutdown {
     async fn wait(&mut self) -> &'static str {
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl+C"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(luid: u64, addrs: &[[u8; 4]]) -> netif::AdapterInfo {
+        netif::AdapterInfo {
+            if_index: luid as u32,
+            luid,
+            name: format!("a{luid}"),
+            description: String::new(),
+            oper_up: true,
+            ipv4: addrs.iter().map(|a| (Ipv4Addr::from(*a), 24)).collect(),
+        }
+    }
+
+    #[test]
+    fn own_addresses_exclude_the_hotspot_adapter() {
+        let hotspot = adapter(1, &[[192, 168, 137, 1]]);
+        let lan = adapter(2, &[[192, 168, 1, 50], [10, 0, 0, 5]]);
+        let loopback = adapter(3, &[[127, 0, 0, 1]]);
+        let all = [hotspot.clone(), lan, loopback];
+        let own = own_addresses(&all, &hotspot);
+        assert_eq!(own.len(), 3);
+        assert!(own.contains(&Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(own.contains(&Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!own.contains(&Ipv4Addr::new(192, 168, 137, 1)));
     }
 }

@@ -93,6 +93,11 @@ impl Pool {
         &self.leases
     }
 
+    /// The active lease that holds `ip`, if any.
+    pub fn lease_for_ip(&self, ip: Ipv4Addr, now: u64) -> Option<&Lease> {
+        self.leases.iter().find(|l| l.ip == ip && l.expires > now)
+    }
+
     /// True once if the persistent lease state changed since the last call.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
@@ -683,5 +688,19 @@ mod tests {
             p.offer("new", None, NOW),
             Some(Ipv4Addr::from(first + 4000))
         );
+    }
+
+    #[test]
+    fn lease_lookup_by_address_ignores_expired_leases() {
+        let mut pool = Pool::new(ip(10), ip(20), ip(1), 1);
+        let addr = pool.offer("k", None, NOW).unwrap();
+        assert!(
+            pool.lease_for_ip(addr, NOW).is_none(),
+            "an offer is not a lease"
+        );
+        pool.ack("k", mac(1), addr, None, NOW).unwrap();
+        assert_eq!(pool.lease_for_ip(addr, NOW + 1).unwrap().mac, mac(1));
+        assert!(pool.lease_for_ip(ip(11), NOW).is_none());
+        assert!(pool.lease_for_ip(addr, NOW + 3600).is_none());
     }
 }

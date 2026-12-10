@@ -14,8 +14,8 @@
 //! same publisher twice); the caller owns that restart policy, see
 //! `RestartPolicy`.
 //!
-//! Windows runs no DHCP server for this network (that is Internet Connection
-//! Sharing's job, which we avoid); tetherlink's own DHCP server does it.
+//! Addressing is tetherlink's own DHCP server's job (it captures the clients'
+//! requests, see `relay`), unless `dhcp.mode` hands it to Windows.
 
 use std::time::Duration;
 

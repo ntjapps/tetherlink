@@ -1,16 +1,21 @@
 //! tetherlink: host a Wi-Fi hotspot on Windows and share the PC's own
 //! connection through a user-space network stack.
 //!
-//! Stage 1: hotspot, DHCP and the CLI. Packet capture, DNS and TCP/UDP
-//! relaying are added in later stages (see README).
+//! Stages 1 and 2: the hotspot, DHCP, and the relay that gives its clients
+//! internet access (packet capture, DNS, TCP/UDP/ICMP). The rest of the CLI
+//! follows in later stages (see README).
 
 mod clients;
 mod config;
 mod dhcp;
-mod firewall;
+mod divert;
+mod dns;
 mod hotspot;
 mod mac;
 mod netif;
+mod packet;
+mod ping;
+mod relay;
 mod start;
 
 use std::path::{Path, PathBuf};

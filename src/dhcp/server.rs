@@ -1,20 +1,20 @@
-//! DHCP message handling (`Engine`) and the UDP loop that drives it (`run`).
+//! DHCP message handling (`Engine`): a decoded client message in, the reply
+//! out. The relay captures the packets and sends the replies.
 //!
 //! Replies are always broadcast to 255.255.255.255:68: a client that is still
 //! configuring has no IP address and cannot be ARPed, so unicasting to it is
 //! not reliable.
 
-use std::{convert::Infallible, io::ErrorKind, net::Ipv4Addr, path::Path, time::Duration};
+use std::{net::Ipv4Addr, path::Path};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use dhcproto::{
-    v4::{DhcpOption, Message, MessageType, Opcode, OptionCode, CLIENT_PORT, SERVER_PORT},
-    Decodable, Encodable,
+    v4::{DhcpOption, Message, MessageType, Opcode, OptionCode},
+    Encodable,
 };
-use tokio::{net::UdpSocket, time::sleep};
 use tracing::{debug, info, warn};
 
-use super::{now_secs, save_leases, Access, ClientFilter, Lease, Pool};
+use super::{save_leases, Access, ClientFilter, Lease, Pool};
 use crate::mac::Mac;
 
 /// Pad replies to the classic BOOTP minimum so strict relays and clients accept them.
@@ -43,6 +43,13 @@ impl Engine {
             pool,
             filter,
         }
+    }
+
+    /// True if `ip` is held by an active lease of a client that is allowed.
+    pub fn permits(&self, ip: Ipv4Addr, now: u64) -> bool {
+        self.pool
+            .lease_for_ip(ip, now)
+            .is_some_and(|lease| self.filter.check(lease.mac) == Access::Allowed)
     }
 
     /// Leases to persist if they changed since the last call.
@@ -125,7 +132,7 @@ impl Engine {
             info!(%mac, why, "released the lease of a client that is not permitted");
         }
         // A client taking another server's offer is none of our business.
-        let for_us = server_id(req).map_or(true, |server| server == self.params.server_ip);
+        let for_us = server_id(req).is_none_or(|server| server == self.params.server_ip);
         if kind == MessageType::Request && for_us {
             info!(%mac, why, "refusing request from a client that is not permitted");
             return Some(self.nak(req, "client is not permitted"));
@@ -320,150 +327,6 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Datagram buffer: large enough for any UDP payload, so no receive can be
-/// truncated.
-const RECV_BUF_LEN: usize = 65536;
-/// Unclassified receive errors in a row before the socket is given up.
-const MAX_UNKNOWN_FAILURES: u32 = 20;
-
-/// Open the DHCP socket bound to `ip`:67. On Windows it takes the port
-/// exclusively (`SO_EXCLUSIVEADDRUSE`) so no other program can share it.
-#[cfg(windows)]
-fn open(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
-    use std::{net::SocketAddrV4, os::windows::io::AsRawSocket};
-
-    use socket2::{Domain, Protocol, Socket, Type};
-    use windows::Win32::Networking::WinSock::{
-        setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-    };
-
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    let on = 1u32.to_ne_bytes();
-    // SAFETY: the handle is a live socket owned by `socket` and `on` outlives
-    // the call.
-    let rc = unsafe {
-        setsockopt(
-            SOCKET(socket.as_raw_socket() as usize),
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            Some(&on),
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    socket.bind(&SocketAddrV4::new(ip, SERVER_PORT).into())?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
-}
-
-#[cfg(not(windows))]
-fn open(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
-    let socket = std::net::UdpSocket::bind((ip, SERVER_PORT))?;
-    socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket)
-}
-
-/// Bind the DHCP server socket to the hotspot address, port 67.
-///
-/// Bound to the specific gateway address (not 0.0.0.0) so only traffic arriving
-/// on the hotspot interface is seen and no other interface's DHCP chatter
-/// reaches us. Windows delivers limited-broadcast DHCPDISCOVERs received on an
-/// interface to a socket bound to that interface's unicast address.
-/// Another DHCP server already owns the port on the hotspot address. On
-/// Windows this is usually Internet Connection Sharing, which serves Wi-Fi
-/// Direct groups by itself; the caller can then leave addressing to it.
-#[derive(Debug)]
-pub struct PortInUse {
-    pub ip: Ipv4Addr,
-    source: std::io::Error,
-}
-
-impl std::fmt::Display for PortInUse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "UDP port {SERVER_PORT} on {} is already in use by another DHCP server ({})",
-            self.ip, self.source
-        )
-    }
-}
-
-impl std::error::Error for PortInUse {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-pub async fn bind(ip: Ipv4Addr) -> Result<UdpSocket> {
-    let mut retries = 0;
-    let socket = loop {
-        match open(ip) {
-            Ok(socket) => break socket,
-            // A freshly added address is briefly unusable while Windows
-            // checks it for duplicates.
-            Err(e) if e.kind() == ErrorKind::AddrNotAvailable && retries < 20 => {
-                retries += 1;
-                sleep(Duration::from_millis(250)).await;
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
-                return Err(PortInUse { ip, source: e }.into());
-            }
-            Err(e) => return Err(e).with_context(|| format!("binding DHCP socket on {ip}")),
-        }
-    };
-    socket
-        .set_broadcast(true)
-        .context("enabling broadcast on the DHCP socket")?;
-    Ok(socket)
-}
-
-/// What a socket error means for the server loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IoFailure {
-    /// Concerns one datagram (a reset caused by an earlier ICMP error, an
-    /// oversized packet, ...): skip it and carry on.
-    Datagram,
-    /// The socket or its address is gone: the session has to be rebuilt.
-    SocketDead,
-    /// Not recognised: tolerated for a while, then treated as fatal.
-    Unknown,
-}
-
-/// Winsock error codes, as `raw_os_error` reports them on Windows.
-fn classify_winsock(code: i32) -> Option<IoFailure> {
-    match code {
-        // WSAEINTR, WSAEWOULDBLOCK, WSAEMSGSIZE, WSAENETUNREACH, WSAENETRESET,
-        // WSAECONNABORTED, WSAECONNRESET, WSAETIMEDOUT, WSAEHOSTUNREACH
-        10004 | 10035 | 10040 | 10051 | 10052 | 10053 | 10054 | 10060 | 10065 => {
-            Some(IoFailure::Datagram)
-        }
-        // WSAEBADF, WSAEINVAL (not bound), WSAENOTSOCK, WSAEADDRNOTAVAIL,
-        // WSAENETDOWN, WSAENOTCONN, WSAESHUTDOWN, WSA_OPERATION_ABORTED
-        10009 | 10022 | 10038 | 10049 | 10050 | 10057 | 10058 | 995 => Some(IoFailure::SocketDead),
-        _ => None,
-    }
-}
-
-fn classify_io_error(e: &std::io::Error) -> IoFailure {
-    if cfg!(windows) {
-        if let Some(failure) = e.raw_os_error().and_then(classify_winsock) {
-            return failure;
-        }
-    }
-    match e.kind() {
-        ErrorKind::ConnectionReset
-        | ErrorKind::ConnectionAborted
-        | ErrorKind::WouldBlock
-        | ErrorKind::Interrupted
-        | ErrorKind::TimedOut => IoFailure::Datagram,
-        ErrorKind::AddrNotAvailable | ErrorKind::NotConnected | ErrorKind::BrokenPipe => {
-            IoFailure::SocketDead
-        }
-        _ => IoFailure::Unknown,
-    }
-}
-
 /// Write the leases if they changed; a failed save is retried with the next one.
 pub fn save_if_changed(engine: &mut Engine, lease_path: &Path, now: u64) {
     let saved = engine
@@ -475,65 +338,10 @@ pub fn save_if_changed(engine: &mut Engine, lease_path: &Path, now: u64) {
     }
 }
 
-/// Serve DHCP until the socket is dead (it returns the reason). Errors that
-/// concern a single datagram never end the loop.
-pub async fn run(socket: &UdpSocket, engine: &mut Engine, lease_path: &Path) -> Result<Infallible> {
-    let mut buf = vec![0u8; RECV_BUF_LEN];
-    let mut unknown_failures = 0u32;
-    loop {
-        let (len, from) = match socket.recv_from(&mut buf).await {
-            Ok(received) => {
-                unknown_failures = 0;
-                received
-            }
-            Err(e) => match classify_io_error(&e) {
-                // Windows reports an earlier ICMP port-unreachable (a client
-                // that vanished after our broadcast) as a reset on the next
-                // receive.
-                IoFailure::Datagram => {
-                    debug!("skipping a failed DHCP receive: {e}");
-                    continue;
-                }
-                IoFailure::SocketDead => bail!("the DHCP socket is no longer usable: {e}"),
-                IoFailure::Unknown => {
-                    unknown_failures += 1;
-                    if unknown_failures >= MAX_UNKNOWN_FAILURES {
-                        bail!("DHCP socket receive keeps failing: {e}");
-                    }
-                    warn!("DHCP receive failed: {e}");
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            },
-        };
-        let req = match Message::from_bytes(&buf[..len]) {
-            Ok(req) => req,
-            Err(e) => {
-                debug!(%from, "ignoring undecodable packet: {e}");
-                continue;
-            }
-        };
-        let now = now_secs();
-        if let Some(reply) = engine.handle(&req, now) {
-            match encode(&reply) {
-                Ok(bytes) => {
-                    let dest = (Ipv4Addr::BROADCAST, CLIENT_PORT);
-                    if let Err(e) = socket.send_to(&bytes, dest).await {
-                        if classify_io_error(&e) == IoFailure::SocketDead {
-                            bail!("the DHCP socket is no longer usable: {e}");
-                        }
-                        warn!("sending DHCP reply failed: {e}");
-                    }
-                }
-                Err(e) => warn!("{e:#}"),
-            }
-        }
-        save_if_changed(engine, lease_path, now);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use dhcproto::Decodable;
+
     use super::*;
 
     const NOW: u64 = 1_000_000;
@@ -888,29 +696,17 @@ mod tests {
     }
 
     #[test]
-    fn winsock_errors_are_classified() {
-        for code in [10040, 10054, 10052, 10060, 10051, 10065] {
-            assert_eq!(classify_winsock(code), Some(IoFailure::Datagram), "{code}");
-        }
-        for code in [10038, 10050, 10049, 10058, 10022] {
-            assert_eq!(
-                classify_winsock(code),
-                Some(IoFailure::SocketDead),
-                "{code}"
-            );
-        }
-        assert_eq!(classify_winsock(10013), None);
-    }
+    fn permits_only_active_leases_of_allowed_clients() {
+        let mut e = engine();
+        let addr = bind_client(&mut e, 1, NOW);
+        assert!(e.permits(addr, NOW + 1));
+        assert!(!e.permits(ip(15), NOW + 1), "no lease");
+        assert!(!e.permits(addr, NOW + 13 * 3600), "expired");
 
-    #[test]
-    fn io_error_kinds_are_classified() {
-        use std::io::{Error, ErrorKind};
-        let kind = |k| classify_io_error(&Error::from(k));
-        assert_eq!(kind(ErrorKind::ConnectionReset), IoFailure::Datagram);
-        assert_eq!(kind(ErrorKind::WouldBlock), IoFailure::Datagram);
-        assert_eq!(kind(ErrorKind::AddrNotAvailable), IoFailure::SocketDead);
-        assert_eq!(kind(ErrorKind::NotConnected), IoFailure::SocketDead);
-        assert_eq!(kind(ErrorKind::PermissionDenied), IoFailure::Unknown);
+        // A lease restored for a client that has since been blocked is not honoured.
+        let mut blocked = engine_with(ClientFilter::new(vec![], vec![mac(1)]), 20);
+        blocked.pool.restore(e.pool.leases().to_vec());
+        assert!(!blocked.permits(addr, NOW + 1));
     }
 
     #[test]

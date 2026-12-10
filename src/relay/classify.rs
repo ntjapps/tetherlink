@@ -1,0 +1,361 @@
+//! What to do with a captured packet: hand it to a gateway service (DHCP), to
+//! the user-space stack, or drop it. Pure, so every rule is unit-tested.
+
+use std::{collections::HashSet, net::Ipv4Addr};
+
+use crate::{
+    config::{DhcpMode, Subnet},
+    packet::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP},
+};
+
+const DNS_PORT: u16 = 53;
+const DHCP_SERVER_PORT: u16 = 67;
+
+/// Why a packet is not relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Malformed,
+    Fragment,
+    Oversize,
+    /// Source address outside the hotspot subnet, or the gateway's own address.
+    BadSource,
+    /// `dhcp.mode = "tetherlink"` relays only addresses with an active lease.
+    NotLeased,
+    /// Destination the relay never connects to, see `Rules::flow_denied`.
+    BlockedDestination,
+    /// Not TCP, UDP or ICMP echo.
+    Protocol,
+}
+
+/// What kind of traffic a packet handed to the stack is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Tcp,
+    Udp,
+    /// TCP or UDP port 53, whatever the destination.
+    Dns,
+    /// ICMP, to the gateway or another host.
+    Icmp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// A DHCP message for tetherlink's DHCP server.
+    Dhcp,
+    Stack(Kind),
+    Drop(Reason),
+}
+
+pub struct Rules {
+    pub subnet: Subnet,
+    pub gateway: Ipv4Addr,
+    pub mtu: usize,
+    pub dhcp: DhcpMode,
+    /// Addresses of this PC's own other interfaces.
+    pub own: HashSet<Ipv4Addr>,
+}
+
+impl Rules {
+    /// Classify one captured IPv4 packet. `permitted` says whether a source
+    /// address may use the relay (an active lease in `tetherlink` DHCP mode).
+    pub fn classify(&self, packet: &[u8], permitted: impl Fn(Ipv4Addr) -> bool) -> Action {
+        let Some(ip) = packet::parse_ipv4(packet) else {
+            return Action::Drop(Reason::Malformed);
+        };
+        if ip.fragment {
+            return Action::Drop(Reason::Fragment);
+        }
+        if packet.len() > self.mtu {
+            return Action::Drop(Reason::Oversize);
+        }
+        if ip.protocol == PROTO_UDP
+            && self.dhcp == DhcpMode::Tetherlink
+            && packet::dst_port(ip.payload) == Some(DHCP_SERVER_PORT)
+        {
+            let plausible = ip.src.is_unspecified() || self.subnet.contains(ip.src);
+            return if plausible && ip.src != self.gateway {
+                Action::Dhcp
+            } else {
+                Action::Drop(Reason::BadSource)
+            };
+        }
+        if !self.subnet.contains(ip.src) || ip.src == self.gateway {
+            return Action::Drop(Reason::BadSource);
+        }
+        if self.dhcp == DhcpMode::Tetherlink && !permitted(ip.src) {
+            return Action::Drop(Reason::NotLeased);
+        }
+        match ip.protocol {
+            PROTO_TCP | PROTO_UDP => {
+                if packet::dst_port(ip.payload) == Some(DNS_PORT) {
+                    Action::Stack(Kind::Dns)
+                } else if self.flow_denied(ip.dst) {
+                    Action::Drop(Reason::BlockedDestination)
+                } else if ip.protocol == PROTO_TCP {
+                    Action::Stack(Kind::Tcp)
+                } else {
+                    Action::Stack(Kind::Udp)
+                }
+            }
+            PROTO_ICMP => {
+                if ip.dst == self.gateway {
+                    Action::Stack(Kind::Icmp)
+                } else if self.echo_denied(ip.dst) {
+                    Action::Drop(Reason::BlockedDestination)
+                } else {
+                    Action::Stack(Kind::Icmp)
+                }
+            }
+            _ => Action::Drop(Reason::Protocol),
+        }
+    }
+
+    /// Destinations a client may not open TCP or UDP flows to: this PC itself
+    /// (loopback, the gateway address, the PC's other addresses), other
+    /// hotspot clients, and addresses that are not unicast hosts. Otherwise a
+    /// client could reach services the PC only offers to itself.
+    fn flow_denied(&self, dst: Ipv4Addr) -> bool {
+        dst == self.gateway || self.own.contains(&dst) || self.echo_denied(dst)
+    }
+
+    /// Destinations that cannot be pinged on a client's behalf.
+    fn echo_denied(&self, dst: Ipv4Addr) -> bool {
+        dst.is_loopback()
+            || dst.is_unspecified()
+            || dst.is_multicast()
+            || dst.is_broadcast()
+            || dst.is_link_local()
+            || dst.octets()[0] >= 240
+            || self.subnet.contains(dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use etherparse::PacketBuilder;
+
+    use super::*;
+
+    const GW: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
+    const CLIENT: [u8; 4] = [192, 168, 137, 20];
+
+    fn rules(dhcp: DhcpMode) -> Rules {
+        Rules {
+            subnet: Subnet::parse("192.168.137.0/24").unwrap(),
+            gateway: GW,
+            mtu: 1500,
+            dhcp,
+            own: HashSet::from([Ipv4Addr::new(192, 168, 1, 50)]),
+        }
+    }
+
+    fn all(_: Ipv4Addr) -> bool {
+        true
+    }
+
+    fn udp(src: [u8; 4], dst: [u8; 4], dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(src, dst, 64)
+            .udp(40000, dst_port)
+            .write(&mut out, payload)
+            .unwrap();
+        out
+    }
+
+    fn tcp(src: [u8; 4], dst: [u8; 4], dst_port: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(src, dst, 64)
+            .tcp(40000, dst_port, 1, 1000)
+            .syn()
+            .write(&mut out, &[])
+            .unwrap();
+        out
+    }
+
+    fn icmp(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(src, dst, 64)
+            .icmpv4_echo_request(1, 1)
+            .write(&mut out, b"hi")
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn ordinary_flows_go_to_the_stack() {
+        let r = rules(DhcpMode::Tetherlink);
+        assert_eq!(
+            r.classify(&tcp(CLIENT, [93, 184, 216, 34], 443), all),
+            Action::Stack(Kind::Tcp)
+        );
+        assert_eq!(
+            r.classify(&udp(CLIENT, [93, 184, 216, 34], 443, b"quic"), all),
+            Action::Stack(Kind::Udp)
+        );
+        assert_eq!(
+            r.classify(&icmp(CLIENT, [198, 51, 100, 7]), all),
+            Action::Stack(Kind::Icmp)
+        );
+        // LAN hosts of the PC's network are reachable.
+        assert_eq!(
+            r.classify(&tcp(CLIENT, [192, 168, 1, 10], 80), all),
+            Action::Stack(Kind::Tcp)
+        );
+    }
+
+    #[test]
+    fn dns_goes_to_the_stack_for_any_destination() {
+        let r = rules(DhcpMode::Tetherlink);
+        for dst in [
+            [192, 168, 137, 1],
+            [203, 0, 113, 8],
+            [127, 0, 0, 1],
+            [192, 168, 1, 50],
+        ] {
+            assert_eq!(
+                r.classify(&udp(CLIENT, dst, 53, b"q"), all),
+                Action::Stack(Kind::Dns)
+            );
+            assert_eq!(
+                r.classify(&tcp(CLIENT, dst, 53), all),
+                Action::Stack(Kind::Dns)
+            );
+        }
+    }
+
+    #[test]
+    fn dhcp_is_captured_only_in_tetherlink_mode() {
+        let discover = udp([0, 0, 0, 0], [255, 255, 255, 255], 67, &[1; 240]);
+        assert_eq!(
+            rules(DhcpMode::Tetherlink).classify(&discover, |_| false),
+            Action::Dhcp
+        );
+        let renew = udp(CLIENT, [192, 168, 137, 1], 67, &[1; 240]);
+        assert_eq!(
+            rules(DhcpMode::Tetherlink).classify(&renew, |_| false),
+            Action::Dhcp
+        );
+        // In Windows mode such a packet is an ordinary (denied) flow to the gateway.
+        assert_eq!(
+            rules(DhcpMode::Windows).classify(&renew, all),
+            Action::Drop(Reason::BlockedDestination)
+        );
+        // Spoofed sources are not DHCP clients.
+        let spoof = udp([10, 9, 8, 7], [255, 255, 255, 255], 67, &[1; 240]);
+        assert_eq!(
+            rules(DhcpMode::Tetherlink).classify(&spoof, all),
+            Action::Drop(Reason::BadSource)
+        );
+        let as_gateway = udp([192, 168, 137, 1], [255, 255, 255, 255], 67, &[1; 240]);
+        assert_eq!(
+            rules(DhcpMode::Tetherlink).classify(&as_gateway, all),
+            Action::Drop(Reason::BadSource)
+        );
+    }
+
+    #[test]
+    fn only_leased_addresses_are_relayed_in_tetherlink_mode() {
+        let packet = tcp(CLIENT, [198, 51, 100, 7], 443);
+        let leased = |ip: Ipv4Addr| ip == Ipv4Addr::from(CLIENT);
+        let r = rules(DhcpMode::Tetherlink);
+        assert_eq!(r.classify(&packet, leased), Action::Stack(Kind::Tcp));
+        assert_eq!(
+            r.classify(&packet, |_| false),
+            Action::Drop(Reason::NotLeased)
+        );
+        // Windows mode relays everything from the subnet and never asks.
+        let w = rules(DhcpMode::Windows);
+        assert_eq!(w.classify(&packet, |_| false), Action::Stack(Kind::Tcp));
+    }
+
+    #[test]
+    fn foreign_and_gateway_sources_are_dropped() {
+        for mode in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            let r = rules(mode);
+            assert_eq!(
+                r.classify(&tcp([10, 0, 0, 5], [198, 51, 100, 7], 443), all),
+                Action::Drop(Reason::BadSource)
+            );
+            assert_eq!(
+                r.classify(&tcp([192, 168, 137, 1], [198, 51, 100, 7], 443), all),
+                Action::Drop(Reason::BadSource)
+            );
+        }
+    }
+
+    #[test]
+    fn pc_local_and_non_unicast_destinations_are_blocked() {
+        let r = rules(DhcpMode::Tetherlink);
+        for dst in [
+            [127, 0, 0, 1],
+            [192, 168, 137, 1],   // gateway
+            [192, 168, 137, 50],  // another client
+            [192, 168, 137, 255], // subnet broadcast
+            [192, 168, 1, 50],    // this PC's own LAN address
+            [0, 0, 0, 0],
+            [224, 0, 0, 251],
+            [255, 255, 255, 255],
+            [169, 254, 1, 1],
+            [250, 0, 0, 1],
+        ] {
+            assert_eq!(
+                r.classify(&tcp(CLIENT, dst, 8080), all),
+                Action::Drop(Reason::BlockedDestination),
+                "{dst:?}"
+            );
+            assert_eq!(
+                r.classify(&udp(CLIENT, dst, 8080, b"x"), all),
+                Action::Drop(Reason::BlockedDestination),
+                "{dst:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn icmp_to_the_gateway_and_this_pcs_lan_address_is_allowed() {
+        let r = rules(DhcpMode::Tetherlink);
+        assert_eq!(
+            r.classify(&icmp(CLIENT, [192, 168, 137, 1]), all),
+            Action::Stack(Kind::Icmp)
+        );
+        assert_eq!(
+            r.classify(&icmp(CLIENT, [192, 168, 1, 50]), all),
+            Action::Stack(Kind::Icmp)
+        );
+        for dst in [
+            [127, 0, 0, 1],
+            [192, 168, 137, 77],
+            [224, 0, 0, 1],
+            [255, 255, 255, 255],
+        ] {
+            assert_eq!(
+                r.classify(&icmp(CLIENT, dst), all),
+                Action::Drop(Reason::BlockedDestination),
+                "{dst:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_fragmented_oversized_and_other_protocols_are_dropped() {
+        let r = rules(DhcpMode::Windows);
+        assert_eq!(
+            r.classify(&[0x45, 0, 0], all),
+            Action::Drop(Reason::Malformed)
+        );
+
+        let mut fragment = tcp(CLIENT, [198, 51, 100, 7], 443);
+        fragment[6] = 0x20;
+        assert_eq!(r.classify(&fragment, all), Action::Drop(Reason::Fragment));
+
+        let big = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1500]);
+        assert_eq!(r.classify(&big, all), Action::Drop(Reason::Oversize));
+        let fits = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1472]);
+        assert_eq!(fits.len(), 1500);
+        assert_eq!(r.classify(&fits, all), Action::Stack(Kind::Udp));
+
+        let mut gre = udp(CLIENT, [198, 51, 100, 7], 443, b"x");
+        gre[9] = 47;
+        assert_eq!(r.classify(&gre, all), Action::Drop(Reason::Protocol));
+    }
+}

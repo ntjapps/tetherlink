@@ -10,25 +10,58 @@ normal routing, DNS and network policy.
 
 ## Status
 
-Early development. Stage 1 is in place: `tetherlink start` brings up the
-hotspot, gives it its gateway address and runs a DHCP server, so devices can
-join and get an address and the gateway answers ping. Traffic from connected
-devices is not relayed yet (stage 2).
+Early development. Stages 1 and 2 are in place: `tetherlink start` brings up
+the hotspot, gives it its gateway address, answers DHCP and relays the
+traffic of connected devices to the internet through the PC's own connection
+(TCP, UDP, DNS and ping).
 
 | Stage | Scope |
 |---|---|
 | 1 | Hotspot via Wi-Fi Direct legacy mode, DHCP, client list |
-| 2 | Packet capture, TCP and UDP relaying, DNS |
+| 2 | Packet capture (WinDivert), TCP, UDP and ICMP relaying, DNS |
 | 3 | CLI commands, client list, allow/block by MAC, watchdog |
 | 4 | Probe mode, tray icon, Windows service |
+
+## How it works
+
+Packets that devices send on the hotspot network are captured with
+[WinDivert](https://github.com/basil00/WinDivert) (hotspot interface only,
+IPv4 from the hotspot subnet) and terminated in a user-space TCP/IP stack.
+Each TCP connection and UDP flow is then re-created as an ordinary socket of
+the PC, so it follows the PC's normal routing, DNS and network policy.
+Windows IP forwarding and Internet Connection Sharing's NAT are never turned
+on.
+
+- DHCP: requests are captured before Windows sees them and answered by
+  tetherlink (see `dhcp.mode`).
+- DNS: queries to port 53, whatever the address, are forwarded unchanged to
+  the DNS servers the PC itself uses (those of the interface the default
+  route uses first).
+- Ping: answered by tetherlink for the gateway address; other hosts are
+  pinged from the PC. Other ICMP messages (so traceroute) are not relayed.
+- IPv6 is not relayed: the hotspot network is IPv4 only and devices fall back
+  to it.
+- Devices cannot reach the PC itself through the relay: addresses of the PC,
+  loopback, other hotspot devices, multicast and broadcast are refused. Other
+  hosts on the PC's own network are reachable.
+- At most 1024 flows per device and 4096 in total are open at a time.
 
 ## Requirements
 
 - Windows 10/11 x64 with a Wi-Fi adapter that supports Wi-Fi Direct
-- Administrator rights (needed to run the hotspot and assign its address;
-  packet capture, added in a later stage, also loads the WinDivert driver)
-- Windows Mobile Hotspot and Internet Connection Sharing turned off; they use
-  the same Wi-Fi hardware and their own DHCP server
+- Administrator rights (needed to run the hotspot, assign its address and load
+  the WinDivert driver)
+- `WinDivert.dll` and `WinDivert64.sys` next to `tetherlink.exe` (they are
+  part of the release package)
+- Windows Mobile Hotspot turned off; it uses the same Wi-Fi hardware. The
+  Internet Connection Sharing service may keep running: tetherlink takes the
+  hotspot's packets before it sees them
+
+Security software may flag or block the WinDivert driver (a packet-capture
+driver is something malware uses too). The files are the unmodified, signed
+official release. If `tetherlink start` reports that WinDivert could not be
+opened, the message includes the Windows error code and a hint; an antivirus
+exclusion for the folder usually helps.
 
 ## Usage
 
@@ -49,38 +82,59 @@ tetherlink start
 `start` runs in the foreground and stops cleanly on Ctrl+C (or when the
 console is closed). It starts the access point, finds the hotspot's network
 adapter, assigns it the first host address of `network.subnet` (for example
-`192.168.137.1`) and serves DHCP from `network.dhcp_range_start` to
-`dhcp_range_end` (at most 4096 addresses). Each new lease is logged.
+`192.168.137.1`), starts the packet capture and relays traffic. Each new DHCP
+lease is logged, and so is the first packet captured from each device ("first
+packet from 192.168.137.x"). Every 60 seconds and when it stops, tetherlink
+logs a summary with packet counts and the bytes and flows per device; set
+`RUST_LOG=debug` to see the packet counts by kind and by reason for dropping.
 
-While it runs, tetherlink adds a Windows Firewall rule named
-`tetherlink DHCP (UDP 67)` that allows inbound UDP port 67 for
-`tetherlink.exe`, and removes it again on exit. If the rule cannot be added a
-warning is logged and the server keeps running.
+If Windows stops the access point, or the packet capture fails, tetherlink
+tears the whole setup down (capture first, then the relay, the adapter
+address and the access point) and rebuilds it after 2, 4, 8, 16 and 30
+seconds, and gives up after five failed attempts in a row. Leases are kept
+across rebuilds.
 
-If Windows stops the access point, or the DHCP socket fails, tetherlink tears
-the whole setup down and rebuilds it (new access point, adapter address,
-firewall rule and DHCP socket) after 2, 4, 8, 16 and 30 seconds, and gives up
-after five failed attempts in a row. Leases are kept across rebuilds.
+### DHCP mode
 
-Leases are saved next to the config file as `tetherlink-leases.json`, so
-devices keep their addresses across restarts. List them with:
+`dhcp.mode` in the config file decides who hands out addresses:
 
-```
-tetherlink clients
-```
-
-Devices listed in `clients.block`, or not in `clients.allow` when that list is
-not empty, get no address: their DHCP requests are refused (a NAK, so they drop
-an address they held) and any lease they had is released. This allow/block is
-enforced at the DHCP level only at this stage. A device that knows the
-hotspot password can still join the Wi-Fi network and configure a static
-address by hand, so it is not a substitute for a strong passphrase. The
-Windows firewall may need to allow ICMP echo (ping) on the hotspot network for
-devices to ping the gateway.
+- `"tetherlink"` (default): tetherlink answers DHCP itself, from
+  `network.dhcp_range_start` to `dhcp_range_end` (at most 4096 addresses).
+  Leases are saved next to the config file as `tetherlink-leases.json`, so
+  devices keep their addresses across restarts. List them with
+  `tetherlink clients`. Devices listed in `clients.block`, or not in
+  `clients.allow` when that list is not empty, get no address: their DHCP
+  requests are refused (a NAK, so they drop an address they held) and any
+  lease they had is released. Only source addresses with an active lease of
+  an allowed device are relayed, so a device that sets a static address by
+  hand still gets nothing. It can still join the Wi-Fi network if it knows
+  the passphrase, so allow/block is not a substitute for a strong passphrase.
+- `"windows"`: tetherlink leaves DHCP (UDP ports 67 and 68) alone and Windows'
+  own sharing service hands out the addresses; every packet from the hotspot
+  subnet is relayed. The client list and `clients.allow`/`block` do not apply.
 
 If the PC is also connected to Wi-Fi, the hotspot shares that radio and runs
 on the same band and channel; devices that only support 2.4 GHz cannot join a
 5 GHz hotspot.
+
+### Limitations
+
+- A TCP connection that cannot be made is shown to the device as a connection
+  that opens and closes at once, not as a refusal.
+- UDP replies from the internet larger than one packet (1472 bytes) are
+  dropped; DNS answers that large are cut short and flagged so the device
+  retries over TCP.
+- Packets that Windows delivers split into fragments are not relayed.
+
+### Troubleshooting
+
+If a device gets an address and can ping `192.168.137.1` but has no internet,
+check the log. The capture is meant to see packets addressed to hosts other
+than the PC (that is what makes the relay work); if tetherlink reports that
+clients were heard but no packet for another host was captured, Windows does
+not hand those packets to the capture driver on this system. Please open an
+issue with the log, and try `dhcp.mode = "windows"` only if the device does
+not get an address at all.
 
 ## Building
 
