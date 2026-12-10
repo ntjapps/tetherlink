@@ -6,15 +6,17 @@ ssid = "tetherlink"
 passphrase = "change-me-please"   # WPA2, 8-63 characters
 
 [network]
-subnet = "192.168.137.0/24"       # gateway is the .1 address
-dhcp_range_start = "192.168.137.10"
+subnet = "192.168.137.0/24"       # CIDR, prefix /8 to /30; the gateway is the first host (.1)
+dhcp_range_start = "192.168.137.10"   # must lie inside the subnet and exclude the gateway
 dhcp_range_end = "192.168.137.250"
 lease_hours = 12
 
 [udp]
+# Used by the UDP relay in a later stage
 idle_timeout_secs = 60
 
 [clients]
-# MAC addresses; an empty allow list means "allow everyone not blocked"
+# MAC addresses, aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff, any case.
+# An empty allow list means "allow everyone not blocked"; block always wins.
 allow = []
 block = []

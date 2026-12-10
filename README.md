@@ -10,20 +10,25 @@ normal routing, DNS and network policy.
 
 ## Status
 
-Early development. Stage 1 (CLI and config) is in place; networking is not yet
-implemented.
+Early development. Stage 1 is in place: `tetherlink start` brings up the
+hotspot, gives it its gateway address and runs a DHCP server, so devices can
+join and get an address and the gateway answers ping. Traffic from connected
+devices is not relayed yet (stage 2).
 
 | Stage | Scope |
 |---|---|
-| 1 | Hotspot via Wi-Fi Direct legacy mode, packet capture, DHCP, ping |
-| 2 | TCP and UDP relaying, DNS |
+| 1 | Hotspot via Wi-Fi Direct legacy mode, DHCP, client list |
+| 2 | Packet capture, TCP and UDP relaying, DNS |
 | 3 | CLI commands, client list, allow/block by MAC, watchdog |
 | 4 | Probe mode, tray icon, Windows service |
 
 ## Requirements
 
 - Windows 10/11 x64 with a Wi-Fi adapter that supports Wi-Fi Direct
-- Administrator rights (packet capture loads the WinDivert driver)
+- Administrator rights (needed to run the hotspot and assign its address;
+  packet capture, added in a later stage, also loads the WinDivert driver)
+- Windows Mobile Hotspot and Internet Connection Sharing turned off; they use
+  the same Wi-Fi hardware and their own DHCP server
 
 ## Usage
 
@@ -37,6 +42,22 @@ implemented.
 tetherlink check-config
 tetherlink start
 ```
+
+`start` runs in the foreground and stops cleanly on Ctrl+C. It starts the
+access point, finds the hotspot's network adapter, assigns it the first host
+address of `network.subnet` (for example `192.168.137.1`) and serves DHCP from
+`network.dhcp_range_start` to `dhcp_range_end`. Each new lease is logged.
+
+Leases are saved next to the config file as `tetherlink-leases.json`, so
+devices keep their addresses across restarts. List them with:
+
+```
+tetherlink clients
+```
+
+Devices listed in `clients.block`, or not in `clients.allow` when that list is
+not empty, get no address. The Windows firewall may need to allow ICMP echo
+(ping) on the hotspot network for devices to ping the gateway.
 
 If the PC is also connected to Wi-Fi, the hotspot shares that radio and runs
 on the same band and channel; devices that only support 2.4 GHz cannot join a
