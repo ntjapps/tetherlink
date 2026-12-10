@@ -2,7 +2,7 @@
 name = "tetherlink"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Windows hotspot that shares the PC's own connection through a user-space network stack"
 license = "Apache-2.0"
 repository = "https://github.com/ntjapps/tetherlink"
@@ -13,9 +13,11 @@ publish = false
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dhcproto = "0.14"
+ipstack = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -26,7 +28,6 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-socket2 = "0.6"
 # Not a direct API: its default `std` feature (which `windows` leaves off) is
 # what lets WinRT async operations be awaited.
 windows-future = "0.2"
@@ -38,11 +39,13 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
-    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinSock",
-    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Services",
-    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
 ] }
+
+[dev-dependencies]
+etherparse = { version = "0.21", default-features = false, features = ["std"] }

@@ -11,10 +11,10 @@ pub struct Config {
     pub hotspot: Hotspot,
     #[serde(default)]
     pub network: Network,
-    // Read by the UDP relay in stage 2.
-    #[allow(dead_code)]
     #[serde(default)]
     pub udp: Udp,
+    #[serde(default)]
+    pub dhcp: Dhcp,
     #[serde(default)]
     pub clients: Clients,
 }
@@ -59,7 +59,7 @@ impl Default for Network {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Udp {
-    #[allow(dead_code)]
+    /// A UDP flow with no traffic in either direction for this long is closed.
     pub idle_timeout_secs: u64,
 }
 
@@ -69,6 +69,26 @@ impl Default for Udp {
             idle_timeout_secs: 60,
         }
     }
+}
+
+/// Who answers the hotspot's DHCP requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DhcpMode {
+    /// tetherlink captures the requests and answers them itself (leases, client
+    /// list and allow/block apply).
+    #[default]
+    Tetherlink,
+    /// Windows' own sharing service hands out addresses; tetherlink never sees
+    /// DHCP and relays every packet from the hotspot subnet.
+    Windows,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcp {
+    #[serde(default)]
+    pub mode: DhcpMode,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -230,6 +250,9 @@ impl Config {
             bail!("hotspot.passphrase must be 8-63 printable ASCII characters (WPA2)");
         }
         self.validate_network()?;
+        if !(1..=86_400).contains(&self.udp.idle_timeout_secs) {
+            bail!("udp.idle_timeout_secs must be between 1 and 86400");
+        }
         self.clients.allow_macs()?;
         self.clients.block_macs()?;
         Ok(())
@@ -274,6 +297,27 @@ mod tests {
         let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
+        assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
+    }
+
+    #[test]
+    fn dhcp_mode_is_parsed_and_validated() {
+        let cfg = Config::parse(&with_network("[dhcp]\nmode = \"windows\"\n")).unwrap();
+        assert_eq!(cfg.dhcp.mode, DhcpMode::Windows);
+        let cfg = Config::parse(&with_network("[dhcp]\nmode = \"tetherlink\"\n")).unwrap();
+        assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
+        assert!(Config::parse(&with_network("[dhcp]\nmode = \"other\"\n")).is_err());
+        assert!(Config::parse(&with_network("[dhcp]\nbogus = 1\n")).is_err());
+    }
+
+    #[test]
+    fn udp_idle_timeout_must_be_sane() {
+        for bad in ["0", "86401"] {
+            let text = with_network(&format!("[udp]\nidle_timeout_secs = {bad}\n"));
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+        let cfg = Config::parse(&with_network("[udp]\nidle_timeout_secs = 5\n")).unwrap();
+        assert_eq!(cfg.udp.idle_timeout_secs, 5);
     }
 
     #[test]

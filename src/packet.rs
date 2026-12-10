@@ -1,0 +1,404 @@
+//! IPv4 packet helpers: reading just enough of a captured packet to decide what
+//! to do with it, building the few packets tetherlink originates itself (DHCP
+//! replies, ICMP echo payloads) and the Internet checksum.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+
+const IPV4_MIN_HEADER: usize = 20;
+const UDP_HEADER: usize = 8;
+const ICMP_HEADER: usize = 8;
+const TTL: u8 = 128;
+const FLAG_DONT_FRAGMENT: u16 = 0x4000;
+/// More-fragments flag and the 13-bit fragment offset.
+const FRAGMENT_BITS: u16 = 0x3fff;
+
+const ICMP_ECHO_REPLY: u8 = 0;
+const ICMP_ECHO_REQUEST: u8 = 8;
+
+/// A parsed IPv4 header with the payload that follows it.
+#[derive(Debug, Clone, Copy)]
+pub struct Ipv4<'a> {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub protocol: u8,
+    /// Part of a fragmented datagram (first, middle or last fragment).
+    pub fragment: bool,
+    pub payload: &'a [u8],
+}
+
+/// Parse an IPv4 packet. Trailing bytes beyond the header's total length are
+/// ignored; a packet shorter than its header claims is rejected.
+pub fn parse_ipv4(packet: &[u8]) -> Option<Ipv4<'_>> {
+    if packet.len() < IPV4_MIN_HEADER || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if header_len < IPV4_MIN_HEADER || total_len < header_len || total_len > packet.len() {
+        return None;
+    }
+    let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+    Some(Ipv4 {
+        src: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+        dst: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+        protocol: packet[9],
+        fragment: flags_and_offset & FRAGMENT_BITS != 0,
+        payload: &packet[header_len..total_len],
+    })
+}
+
+/// The payload of a UDP datagram (the IPv4 payload), checked against the
+/// datagram's own length field.
+pub fn udp_payload(segment: &[u8]) -> Option<&[u8]> {
+    if segment.len() < UDP_HEADER {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([segment[4], segment[5]]));
+    if !(UDP_HEADER..=segment.len()).contains(&length) {
+        return None;
+    }
+    Some(&segment[UDP_HEADER..length])
+}
+
+/// The destination port of a TCP or UDP segment (the IPv4 payload).
+pub fn dst_port(segment: &[u8]) -> Option<u16> {
+    segment
+        .get(2..4)
+        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+/// An ICMP echo request (the IPv4 payload) with a valid checksum.
+#[derive(Debug, Clone, Copy)]
+pub struct EchoRequest<'a> {
+    pub id: u16,
+    pub seq: u16,
+    pub data: &'a [u8],
+}
+
+pub fn parse_echo_request(message: &[u8]) -> Option<EchoRequest<'_>> {
+    if message.len() < ICMP_HEADER
+        || message[0] != ICMP_ECHO_REQUEST
+        || message[1] != 0
+        || checksum(&[message]) != 0
+    {
+        return None;
+    }
+    Some(EchoRequest {
+        id: u16::from_be_bytes([message[4], message[5]]),
+        seq: u16::from_be_bytes([message[6], message[7]]),
+        data: &message[ICMP_HEADER..],
+    })
+}
+
+/// An ICMP echo reply message (no IP header).
+pub fn echo_reply_message(id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(ICMP_HEADER + data.len());
+    message.extend_from_slice(&[ICMP_ECHO_REPLY, 0, 0, 0]);
+    message.extend_from_slice(&id.to_be_bytes());
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(data);
+    let sum = checksum(&[&message]);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    message
+}
+
+/// The Internet checksum (RFC 1071) of the concatenation of `parts`. Only the
+/// last part may have an odd length. A correct message sums to zero.
+pub fn checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum: u32 = 0;
+    for part in parts {
+        let mut words = part.chunks_exact(2);
+        for word in &mut words {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        if let [last] = words.remainder() {
+            sum += u32::from(*last) << 8;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn pseudo_header(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, length: usize) -> [u8; 12] {
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[9] = protocol;
+    pseudo[10..12].copy_from_slice(&(length as u16).to_be_bytes());
+    pseudo
+}
+
+/// An IPv4 packet carrying one UDP datagram, with valid checksums.
+pub fn build_udp(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+    let udp_len = UDP_HEADER + payload.len();
+    let total = IPV4_MIN_HEADER + udp_len;
+    let mut packet = Vec::with_capacity(total);
+    packet.push(0x45);
+    packet.push(0);
+    packet.extend_from_slice(&(total as u16).to_be_bytes());
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(&FLAG_DONT_FRAGMENT.to_be_bytes());
+    packet.push(TTL);
+    packet.push(PROTO_UDP);
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(&src.ip().octets());
+    packet.extend_from_slice(&dst.ip().octets());
+    packet.extend_from_slice(&src.port().to_be_bytes());
+    packet.extend_from_slice(&dst.port().to_be_bytes());
+    packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(payload);
+    let ip_sum = checksum(&[&packet[..IPV4_MIN_HEADER]]);
+    packet[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    let pseudo = pseudo_header(*src.ip(), *dst.ip(), PROTO_UDP, udp_len);
+    let mut udp_sum = checksum(&[&pseudo, &packet[IPV4_MIN_HEADER..]]);
+    if udp_sum == 0 {
+        udp_sum = 0xffff;
+    }
+    packet[26..28].copy_from_slice(&udp_sum.to_be_bytes());
+    packet
+}
+
+/// Recompute the IPv4 header checksum and the TCP/UDP checksum of a captured
+/// packet in place. The capture driver may hand over packets whose checksums
+/// were left for the network card to fill in. Returns false if the packet is
+/// malformed. Fragments keep their transport checksum (it covers data that is
+/// not all here), and a UDP checksum of zero ("none") stays zero.
+pub fn fix_checksums(packet: &mut [u8]) -> bool {
+    let Some(ip) = parse_ipv4(packet) else {
+        return false;
+    };
+    let (src, dst, protocol, fragment) = (ip.src, ip.dst, ip.protocol, ip.fragment);
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    packet[10..12].copy_from_slice(&[0, 0]);
+    let ip_sum = checksum(&[&packet[..header_len]]);
+    packet[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    if fragment {
+        return true;
+    }
+    let segment = &mut packet[header_len..total_len];
+    let offset = match protocol {
+        PROTO_TCP if segment.len() >= 20 => 16,
+        PROTO_UDP if segment.len() >= UDP_HEADER && segment[6..8] != [0, 0] => 6,
+        _ => return true,
+    };
+    segment[offset..offset + 2].copy_from_slice(&[0, 0]);
+    let pseudo = pseudo_header(src, dst, protocol, segment.len());
+    let mut sum = checksum(&[&pseudo, segment]);
+    if sum == 0 && protocol == PROTO_UDP {
+        sum = 0xffff;
+    }
+    segment[offset..offset + 2].copy_from_slice(&sum.to_be_bytes());
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use etherparse::{IcmpEchoHeader, Icmpv4Header, Icmpv4Type, PacketBuilder, SlicedPacket};
+
+    use super::*;
+
+    const GW: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
+    const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 20);
+
+    fn udp_packet(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(CLIENT.octets(), [198, 51, 100, 7], 64)
+            .udp(5000, 53)
+            .write(&mut out, payload)
+            .unwrap();
+        out
+    }
+
+    fn tcp_packet(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(CLIENT.octets(), [198, 51, 100, 7], 64)
+            .tcp(5000, 443, 1, 4096)
+            .syn()
+            .write(&mut out, payload)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn checksum_matches_rfc_1071_example() {
+        // RFC 1071 section 3: the words sum to 0xddf2, whose complement is 0x220d.
+        let data = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(checksum(&[&data]), 0x220d);
+        // An odd trailing byte is padded with zero, and parts concatenate.
+        assert_eq!(
+            checksum(&[&data[..4], &data[4..7]]),
+            checksum(&[&data[..7]])
+        );
+        assert_eq!(checksum(&[&[0xab]]), !0xab00);
+    }
+
+    #[test]
+    fn parses_ipv4_and_udp() {
+        let packet = udp_packet(b"hello");
+        let ip = parse_ipv4(&packet).unwrap();
+        assert_eq!(ip.src, CLIENT);
+        assert_eq!(ip.dst, Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!(ip.protocol, PROTO_UDP);
+        assert!(!ip.fragment);
+        assert_eq!(udp_payload(ip.payload), Some(&b"hello"[..]));
+        assert_eq!(dst_port(ip.payload), Some(53));
+        assert_eq!(&ip.payload[..2], &5000u16.to_be_bytes());
+    }
+
+    #[test]
+    fn rejects_malformed_ipv4() {
+        let good = udp_packet(b"x");
+        assert!(parse_ipv4(&good[..19]).is_none());
+        // Shorter than its total length field says.
+        assert!(parse_ipv4(&good[..good.len() - 1]).is_none());
+        let mut v6 = good.clone();
+        v6[0] = 0x65;
+        assert!(parse_ipv4(&v6).is_none());
+        let mut short_ihl = good.clone();
+        short_ihl[0] = 0x44;
+        assert!(parse_ipv4(&short_ihl).is_none());
+        let mut bad_total = good.clone();
+        bad_total[2..4].copy_from_slice(&10u16.to_be_bytes());
+        assert!(parse_ipv4(&bad_total).is_none());
+        // Trailing padding is ignored.
+        let mut padded = good.clone();
+        padded.extend_from_slice(&[0; 6]);
+        assert_eq!(parse_ipv4(&padded).unwrap().payload, &good[20..]);
+    }
+
+    #[test]
+    fn detects_fragments() {
+        let mut packet = udp_packet(b"x");
+        packet[6] = 0x20; // more fragments
+        assert!(parse_ipv4(&packet).unwrap().fragment);
+        packet[6] = 0x00;
+        packet[7] = 0x08; // offset
+        assert!(parse_ipv4(&packet).unwrap().fragment);
+        packet[6] = 0x40; // don't fragment only
+        packet[7] = 0x00;
+        assert!(!parse_ipv4(&packet).unwrap().fragment);
+    }
+
+    #[test]
+    fn rejects_malformed_udp() {
+        assert!(udp_payload(&[0; 7]).is_none());
+        let mut seg = vec![0u8; 12];
+        seg[4..6].copy_from_slice(&13u16.to_be_bytes());
+        assert!(udp_payload(&seg).is_none());
+        seg[4..6].copy_from_slice(&7u16.to_be_bytes());
+        assert!(udp_payload(&seg).is_none());
+        seg[4..6].copy_from_slice(&10u16.to_be_bytes());
+        assert_eq!(udp_payload(&seg).unwrap().len(), 2);
+        assert_eq!(dst_port(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn built_udp_packet_is_valid_for_an_independent_parser() {
+        let src = SocketAddrV4::new(GW, 67);
+        let dst = SocketAddrV4::new(Ipv4Addr::BROADCAST, 68);
+        let payload: Vec<u8> = (0..301u16).map(|i| i as u8).collect();
+        let packet = build_udp(src, dst, &payload);
+        assert_eq!(packet.len(), 20 + 8 + 301);
+        let sliced = SlicedPacket::from_ip(&packet).unwrap();
+        let ip = match sliced.net.unwrap() {
+            etherparse::NetSlice::Ipv4(ip) => ip,
+            other => panic!("{other:?}"),
+        };
+        let header = ip.header().to_header();
+        assert_eq!(header.header_checksum, header.calc_header_checksum());
+        assert_eq!(header.source, GW.octets());
+        assert_eq!(header.destination, [255; 4]);
+        assert_eq!(header.time_to_live, 128);
+        assert!(header.dont_fragment);
+        let udp = match sliced.transport.unwrap() {
+            etherparse::TransportSlice::Udp(udp) => udp,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((udp.source_port(), udp.destination_port()), (67, 68));
+        assert_eq!(udp.payload(), payload);
+        let expected = udp
+            .to_header()
+            .calc_checksum_ipv4_raw(GW.octets(), [255; 4], &payload)
+            .unwrap();
+        assert_eq!(udp.checksum(), expected);
+    }
+
+    #[test]
+    fn echo_reply_message_has_a_valid_checksum_and_fields() {
+        let message = echo_reply_message(0x1234, 7, b"abcde");
+        assert_eq!(checksum(&[&message]), 0);
+        let (header, data) = Icmpv4Header::from_slice(&message).unwrap();
+        assert_eq!(
+            header.icmp_type,
+            Icmpv4Type::EchoReply(IcmpEchoHeader { id: 0x1234, seq: 7 })
+        );
+        assert_eq!(data, b"abcde");
+        assert_eq!(header.checksum, header.icmp_type.calc_checksum(data));
+    }
+
+    #[test]
+    fn echo_request_parsing_checks_type_and_checksum() {
+        let header = Icmpv4Header::with_checksum(
+            Icmpv4Type::EchoRequest(IcmpEchoHeader { id: 9, seq: 3 }),
+            b"ping",
+        );
+        let mut message = header.to_bytes().to_vec();
+        message.extend_from_slice(b"ping");
+        let request = parse_echo_request(&message).unwrap();
+        assert_eq!(
+            (request.id, request.seq, request.data),
+            (9, 3, &b"ping"[..])
+        );
+        let mut corrupt = message.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(parse_echo_request(&corrupt).is_none());
+        // A reply is not a request.
+        assert!(parse_echo_request(&echo_reply_message(9, 3, b"ping")).is_none());
+        assert!(parse_echo_request(&message[..7]).is_none());
+    }
+
+    #[test]
+    fn fix_checksums_repairs_ip_tcp_and_udp() {
+        for good in [udp_packet(b"payload!"), tcp_packet(b"odd")] {
+            let mut broken = good.clone();
+            broken[10] ^= 0xff; // IP checksum
+            let transport_checksum = if broken[9] == PROTO_TCP { 36 } else { 26 };
+            broken[transport_checksum] ^= 0x55;
+            assert!(fix_checksums(&mut broken));
+            assert_eq!(broken, good);
+        }
+    }
+
+    #[test]
+    fn fix_checksums_leaves_zero_udp_checksum_and_fragments_alone() {
+        let mut packet = udp_packet(b"abc");
+        packet[26..28].copy_from_slice(&[0, 0]);
+        assert!(fix_checksums(&mut packet));
+        assert_eq!(&packet[26..28], &[0, 0]);
+
+        let mut frag = tcp_packet(b"abc");
+        frag[6] = 0x20;
+        frag[10..12].copy_from_slice(&[0, 0]);
+        let tcp_before = frag[36..38].to_vec();
+        assert!(fix_checksums(&mut frag));
+        assert_eq!(&frag[36..38], tcp_before.as_slice());
+        assert_eq!(checksum(&[&frag[..20]]), 0);
+    }
+
+    #[test]
+    fn fix_checksums_rejects_garbage_and_skips_other_protocols() {
+        assert!(!fix_checksums(&mut [0u8; 10]));
+        let mut icmp = udp_packet(b"abcd");
+        icmp[9] = PROTO_ICMP;
+        assert!(fix_checksums(&mut icmp));
+        assert_eq!(checksum(&[&icmp[..20]]), 0);
+    }
+}

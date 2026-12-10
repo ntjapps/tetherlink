@@ -1,8 +1,8 @@
 //! DHCP server for the hotspot subnet.
 //!
 //! `pool` (address and lease bookkeeping) and `server::Engine` (request in,
-//! reply out) are pure and platform independent; `server::run` is the thin UDP
-//! loop around them.
+//! reply out) are pure and platform independent. The relay captures the
+//! requests and sends the replies, see `relay`.
 
 mod pool;
 mod server;
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::mac::Mac;
 
 pub use pool::{Lease, Pool};
-pub use server::{bind, run, save_if_changed, Engine, Params, PortInUse};
+pub use server::{encode, save_if_changed, Engine, Params};
 
 /// File name of the persisted leases, stored next to the config file.
 pub const LEASE_FILE: &str = "tetherlink-leases.json";

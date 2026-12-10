@@ -235,8 +235,8 @@ mod win {
     }
 
     /// True if the Internet Connection Sharing service is running. ICS (also
-    /// used by Windows' own Mobile Hotspot) runs its own DHCP server on
-    /// 192.168.137.0/24, which clashes with ours.
+    /// used by Windows' own Mobile Hotspot) serves DHCP on 192.168.137.0/24
+    /// itself, which tetherlink's capture takes the requests away from.
     pub fn ics_service_running() -> bool {
         // SAFETY: plain service-control-manager calls; every handle that is
         // opened is closed before returning.

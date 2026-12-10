@@ -12,14 +12,24 @@ dhcp_range_start = "192.168.137.10"   # must lie inside the subnet and exclude t
 dhcp_range_end = "192.168.137.250"    # at most 4096 addresses from start to end
 lease_hours = 12
 
+[dhcp]
+# "tetherlink": tetherlink captures the clients' DHCP requests and answers them
+#   itself (leases, `tetherlink clients`, and the allow/block lists below).
+# "windows": Windows' own sharing service hands out addresses; tetherlink then
+#   relays every packet from the hotspot subnet and clients.allow/block do
+#   not apply.
+mode = "tetherlink"
+
 [udp]
-# Used by the UDP relay in a later stage
+# A relayed UDP flow with no traffic in either direction for this long is closed
 idle_timeout_secs = 60
 
 [clients]
 # MAC addresses, aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff, any case.
 # An empty allow list means "allow everyone not blocked"; block always wins.
-# Enforced by the DHCP server only: blocked devices get no address, but a device
-# with the hotspot password can still join and set a static address.
+# With dhcp.mode = "tetherlink": blocked devices get no address, and only
+# addresses with an active lease of an allowed device are relayed, so a static
+# address does not get a device onto the internet. The Wi-Fi network itself
+# stays open to anyone with the passphrase.
 allow = []
 block = []

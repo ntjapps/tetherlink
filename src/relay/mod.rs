@@ -1,0 +1,960 @@
+//! The internet relay: packets that hotspot clients send are captured, run
+//! through a user-space TCP/IP stack and re-originated as ordinary sockets of
+//! this PC, so they follow the PC's own routing, DNS and policy. Windows IP
+//! forwarding and Internet Connection Sharing's NAT stay off.
+//!
+//! Captured packets pass `classify` first: DHCP goes to tetherlink's DHCP
+//! server (replies are built here and injected), everything the relay serves
+//! goes to the stack, the rest is dropped. The stack yields TCP streams, UDP
+//! flows and ICMP; each becomes a task:
+//!
+//! - TCP: connect from this PC to the destination and copy both ways. The
+//!   stack answers the client's SYN itself, so a connection that then fails is
+//!   shown to the client as an immediate close rather than a refusal.
+//! - UDP: one socket per client flow, closed after `udp.idle_timeout_secs`
+//!   without traffic.
+//! - DNS (port 53, any destination): queries are forwarded to the DNS servers
+//!   this PC uses.
+//! - ICMP echo: answered here for the gateway, sent with the Windows ICMP API
+//!   for other hosts (other ICMP messages are dropped).
+
+mod classify;
+mod device;
+mod flows;
+mod stats;
+
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::Path,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Result};
+use dhcproto::{v4::Message, Decodable};
+use ipstack::{
+    IpNumber, IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream,
+    IpStackUnknownTransport, TcpConfig,
+};
+use tokio::{
+    sync::{mpsc, Semaphore},
+    task::JoinSet,
+    time::{interval, Instant, MissedTickBehavior},
+};
+use tracing::{debug, info, warn};
+
+use self::{
+    classify::{Action, Rules},
+    device::StackDevice,
+    flows::{FlowDenied, FlowLimits, FlowPermit, Flows},
+    stats::{ClientTable, Counters},
+};
+use crate::{
+    config::{DhcpMode, Subnet},
+    dhcp::{self, Engine},
+    divert::{self, Wire, WireIo},
+    dns::Dns,
+    packet, ping,
+};
+
+/// Link MTU of the hotspot network.
+const MTU: usize = 1500;
+/// Largest UDP payload that fits one hotspot packet.
+const MAX_UDP_PAYLOAD: usize = MTU - 20 - 8;
+/// A TCP connection with no traffic for this long is closed.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Extra time the stack waits on top of the relay's own UDP idle timeout, so
+/// the relay is the one that ends a flow.
+const STACK_UDP_GRACE: Duration = Duration::from_secs(10);
+/// Packets queued between the capture loop and the stack.
+const STACK_QUEUE: usize = 1024;
+const DHCP_SERVER_PORT: u16 = 67;
+const DHCP_CLIENT_PORT: u16 = 68;
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(10);
+const STATS_INTERVAL: Duration = Duration::from_secs(60);
+/// How long clients may be heard without any packet for a host other than the
+/// gateway before the relay warns that the capture may not see them.
+const NO_REMOTE_TRAFFIC_WARNING: Duration = Duration::from_secs(30);
+const FLOW_LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_PINGS: usize = 8;
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub struct RelayConfig {
+    pub gateway: Ipv4Addr,
+    pub subnet: Subnet,
+    pub dhcp: DhcpMode,
+    pub udp_idle: Duration,
+    /// Addresses of this PC's own network interfaces other than the hotspot's.
+    pub own_addrs: HashSet<Ipv4Addr>,
+}
+
+/// State the flow tasks and the packet device share with the relay loop.
+struct Shared {
+    counters: Counters,
+    clients: ClientTable,
+    flows: Flows,
+    dns: Arc<Dns>,
+    io: Arc<WireIo>,
+    gateway: Ipv4Addr,
+    udp_idle: Duration,
+    pings: Arc<Semaphore>,
+}
+
+pub struct Relay {
+    // Fields are dropped in order: the capture stops first, so no packet is
+    // taken from Windows after that and nothing is left half-handled; then the
+    // flow tasks and the stack go.
+    _capture: Option<divert::Guard>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    inject: mpsc::Sender<Vec<u8>>,
+    to_stack: mpsc::Sender<Vec<u8>>,
+    tasks: JoinSet<()>,
+    stack: IpStack,
+    shared: Arc<Shared>,
+    rules: Rules,
+    health: Health,
+}
+
+/// Timers and flags of the periodic checks.
+struct Health {
+    first_client_packet: Option<Instant>,
+    saw_remote_traffic: bool,
+    warned_no_remote_traffic: bool,
+    last_stats: Instant,
+    last_flow_limit_warning: Option<Instant>,
+}
+
+impl Relay {
+    /// Build the relay around a packet capture. Must run inside the async
+    /// runtime: the stack spawns its tasks. `capture` is stopped first when the
+    /// relay is dropped.
+    pub fn new(
+        wire: Wire,
+        capture: Option<divert::Guard>,
+        config: RelayConfig,
+        dns: Arc<Dns>,
+    ) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            counters: Counters::default(),
+            clients: ClientTable::default(),
+            flows: Flows::new(FlowLimits::default()),
+            dns,
+            io: wire.io,
+            gateway: config.gateway,
+            udp_idle: config.udp_idle,
+            pings: Arc::new(Semaphore::new(MAX_PINGS)),
+        });
+        let (to_stack, from_clients) = mpsc::channel(STACK_QUEUE);
+        let device = StackDevice::new(from_clients, wire.tx.clone(), shared.clone());
+
+        let mut stack_config = IpStackConfig::default();
+        stack_config
+            .mtu(MTU as u16)?
+            .udp_timeout(config.udp_idle + STACK_UDP_GRACE);
+        let mut tcp = TcpConfig::default();
+        tcp.timeout = TCP_IDLE_TIMEOUT;
+        stack_config.with_tcp_config(tcp);
+
+        Ok(Self {
+            _capture: capture,
+            rx: wire.rx,
+            inject: wire.tx,
+            to_stack,
+            tasks: JoinSet::new(),
+            stack: IpStack::new(stack_config, device),
+            rules: Rules {
+                subnet: config.subnet,
+                gateway: config.gateway,
+                mtu: MTU,
+                dhcp: config.dhcp,
+                own: config.own_addrs,
+            },
+            shared,
+            health: Health {
+                first_client_packet: None,
+                saw_remote_traffic: false,
+                warned_no_remote_traffic: false,
+                last_stats: Instant::now(),
+                last_flow_limit_warning: None,
+            },
+        })
+    }
+
+    /// Relay until the capture or the stack stops (the error says why).
+    pub async fn run(&mut self, engine: &mut Engine, lease_path: &Path) -> Result<Infallible> {
+        let mut tick = interval(HOUSEKEEPING_INTERVAL);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                packet = self.rx.recv() => match packet {
+                    Some(packet) => self.on_packet(packet, engine, lease_path).await?,
+                    None => bail!(self.capture_stopped()),
+                },
+                stream = self.stack.accept() => match stream {
+                    Ok(stream) => self.on_stream(stream),
+                    Err(e) => bail!("the user-space network stack stopped: {e}"),
+                },
+                Some(finished) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    if let Err(e) = finished {
+                        if e.is_panic() {
+                            warn!("a relay task panicked: {e}");
+                        }
+                    }
+                }
+                _ = tick.tick() => self.housekeeping(),
+            }
+        }
+    }
+
+    fn capture_stopped(&self) -> String {
+        let reason = self
+            .shared
+            .io
+            .stop_reason
+            .lock()
+            .ok()
+            .and_then(|reason| reason.clone());
+        format!(
+            "packet capture stopped: {}",
+            reason.as_deref().unwrap_or("the capture channel closed")
+        )
+    }
+
+    async fn on_packet(
+        &mut self,
+        mut packet: Vec<u8>,
+        engine: &mut Engine,
+        lease_path: &Path,
+    ) -> Result<()> {
+        let shared = self.shared.clone();
+        shared.counters.captured.bump();
+        let now = dhcp::now_secs();
+        let action = self.rules.classify(&packet, |ip| engine.permits(ip, now));
+        let (src, dst) =
+            packet::parse_ipv4(&packet).map_or((None, None), |ip| (Some(ip.src), Some(ip.dst)));
+
+        if let (Some(src), Some(dst)) = (src, dst) {
+            if action != Action::Dhcp && self.rules.subnet.contains(src) {
+                if shared.clients.record_up(src, packet.len()) {
+                    info!(
+                        client = %src,
+                        to = %dst,
+                        outcome = ?action,
+                        "first packet from {src}: packet capture works"
+                    );
+                }
+                let health = &mut self.health;
+                health.first_client_packet.get_or_insert_with(Instant::now);
+                if matches!(action, Action::Stack(_)) && dst != shared.gateway {
+                    health.saw_remote_traffic = true;
+                }
+            }
+        }
+
+        match action {
+            Action::Dhcp => self.on_dhcp(&packet, engine, lease_path, now).await,
+            Action::Drop(reason) => {
+                shared.counters.dropped(reason).bump();
+                debug!(?src, ?dst, ?reason, "dropped a captured packet");
+                Ok(())
+            }
+            Action::Stack(kind) => {
+                debug!(
+                    ?src,
+                    ?dst,
+                    ?kind,
+                    len = packet.len(),
+                    "relaying a captured packet"
+                );
+                packet::fix_checksums(&mut packet);
+                self.to_stack
+                    .send(packet)
+                    .await
+                    .map_err(|_| anyhow!("the user-space network stack stopped"))
+            }
+        }
+    }
+
+    /// Answer a DHCP message with the DHCP server and inject the reply as
+    /// 192.168.137.1:67 -> 255.255.255.255:68 on the hotspot interface.
+    async fn on_dhcp(
+        &mut self,
+        packet: &[u8],
+        engine: &mut Engine,
+        lease_path: &Path,
+        now: u64,
+    ) -> Result<()> {
+        self.shared.counters.dhcp.bump();
+        let message = packet::parse_ipv4(packet)
+            .and_then(|ip| packet::udp_payload(ip.payload))
+            .and_then(|payload| Message::from_bytes(payload).ok());
+        let Some(message) = message else {
+            debug!("ignoring an undecodable DHCP packet");
+            return Ok(());
+        };
+        if let Some(reply) = engine.handle(&message, now) {
+            match dhcp::encode(&reply) {
+                Ok(bytes) => {
+                    let reply_packet = packet::build_udp(
+                        SocketAddrV4::new(self.shared.gateway, DHCP_SERVER_PORT),
+                        SocketAddrV4::new(Ipv4Addr::BROADCAST, DHCP_CLIENT_PORT),
+                        &bytes,
+                    );
+                    debug!(len = reply_packet.len(), "injecting a DHCP reply");
+                    self.inject
+                        .send(reply_packet)
+                        .await
+                        .map_err(|_| anyhow!("packet injection stopped"))?;
+                }
+                Err(e) => warn!("{e:#}"),
+            }
+        }
+        dhcp::save_if_changed(engine, lease_path, now);
+        Ok(())
+    }
+
+    fn on_stream(&mut self, stream: IpStackStream) {
+        match stream {
+            IpStackStream::Tcp(stream) => self.start_tcp(stream),
+            IpStackStream::Udp(stream) => self.start_udp(stream),
+            IpStackStream::UnknownTransport(packet) => self.start_icmp(packet),
+            IpStackStream::UnknownNetwork(_) => {}
+        }
+    }
+
+    /// Reserve a flow slot for `client`, or count and report the refusal.
+    fn admit(&mut self, client: SocketAddr) -> Option<FlowPermit> {
+        let SocketAddr::V4(client) = client else {
+            return None;
+        };
+        let shared = &self.shared;
+        match shared.flows.try_acquire(*client.ip()) {
+            Ok(permit) => {
+                shared.clients.note_flow(*client.ip());
+                Some(permit)
+            }
+            Err(denied) => {
+                shared.counters.flow_limit.bump();
+                let due = self
+                    .health
+                    .last_flow_limit_warning
+                    .is_none_or(|at| at.elapsed() >= FLOW_LIMIT_WARN_INTERVAL);
+                if due {
+                    self.health.last_flow_limit_warning = Some(Instant::now());
+                    match denied {
+                        FlowDenied::Client => {
+                            warn!(client = %client.ip(), "too many open flows for this client, refusing new ones")
+                        }
+                        FlowDenied::Total => {
+                            warn!("too many open flows in total, refusing new ones")
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn start_tcp(&mut self, mut stream: IpStackTcpStream) {
+        let (client, dst) = (stream.local_addr(), stream.peer_addr());
+        let Some(permit) = self.admit(client) else {
+            return;
+        };
+        let shared = self.shared.clone();
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            if dst.port() == 53 {
+                shared.counters.dns_tcp.bump();
+                match shared.dns.connect_tcp().await {
+                    Ok(mut server) => {
+                        finish_tcp(&client, dst, flows::pipe(&mut stream, &mut server).await)
+                    }
+                    Err(e) => {
+                        shared.counters.tcp_connect_failed.bump();
+                        debug!(%client, "no DNS server reachable over TCP: {e}");
+                    }
+                }
+            } else {
+                shared.counters.tcp_flows.bump();
+                match flows::connect_tcp(dst).await {
+                    Ok(mut server) => {
+                        finish_tcp(&client, dst, flows::pipe(&mut stream, &mut server).await)
+                    }
+                    Err(e) => {
+                        shared.counters.tcp_connect_failed.bump();
+                        debug!(%client, %dst, "could not connect: {e}");
+                    }
+                }
+            }
+            // Dropping the stream closes the client side.
+        });
+    }
+
+    fn start_udp(&mut self, mut stream: IpStackUdpStream) {
+        let (client, dst) = (stream.local_addr(), stream.peer_addr());
+        let Some(permit) = self.admit(client) else {
+            return;
+        };
+        let shared = self.shared.clone();
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            let result = if dst.port() == 53 {
+                shared.counters.dns_udp.bump();
+                flows::dns_udp_flow(&mut stream, &shared.dns, shared.udp_idle, MAX_UDP_PAYLOAD)
+                    .await
+            } else {
+                shared.counters.udp_flows.bump();
+                flows::udp_flow(&mut stream, dst, shared.udp_idle, MAX_UDP_PAYLOAD).await
+            };
+            match result {
+                Ok(()) => debug!(%client, %dst, "udp flow closed"),
+                // The stack's own idle timer, which only runs a little later
+                // than ours.
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    debug!(%client, %dst, "udp flow closed (idle)")
+                }
+                Err(e) => debug!(%client, %dst, "udp flow ended: {e}"),
+            }
+        });
+    }
+
+    /// ICMP echo requests: answered here for the gateway, sent to the real
+    /// host with the ICMP API otherwise. Other ICMP messages are ignored.
+    fn start_icmp(&mut self, packet: IpStackUnknownTransport) {
+        if packet.ip_protocol() != IpNumber::ICMP {
+            return;
+        }
+        let Some(echo) = packet::parse_echo_request(packet.payload()) else {
+            return;
+        };
+        let shared = self.shared.clone();
+        shared.counters.icmp.bump();
+        let (id, seq) = (echo.id, echo.seq);
+        if packet.dst_addr() == std::net::IpAddr::V4(shared.gateway) {
+            let _ = packet.send(packet::echo_reply_message(id, seq, echo.data));
+            return;
+        }
+        let std::net::IpAddr::V4(dst) = packet.dst_addr() else {
+            return;
+        };
+        let Ok(slot) = shared.pings.clone().try_acquire_owned() else {
+            debug!(%dst, "too many pings in flight, dropping one");
+            return;
+        };
+        let data = echo.data.to_vec();
+        self.tasks.spawn(async move {
+            let _slot = slot;
+            match ping::echo(dst, data, PING_TIMEOUT).await {
+                Ok(Some(reply)) => {
+                    let _ = packet.send(packet::echo_reply_message(id, seq, &reply));
+                }
+                Ok(None) => debug!(%dst, "no echo reply"),
+                Err(e) => debug!(%dst, "ping failed: {e:#}"),
+            }
+        });
+    }
+
+    fn housekeeping(&mut self) {
+        let health = &mut self.health;
+        if !health.warned_no_remote_traffic
+            && !health.saw_remote_traffic
+            && health
+                .first_client_packet
+                .is_some_and(|at| at.elapsed() >= NO_REMOTE_TRAFFIC_WARNING)
+        {
+            health.warned_no_remote_traffic = true;
+            warn!(
+                "clients have been heard, but no packet addressed to another host has been \
+                 captured. If clients have no internet access, the packet capture may not see \
+                 packets for destinations other than this PC on this system (see README, \
+                 troubleshooting)"
+            );
+        }
+        if health.last_stats.elapsed() >= STATS_INTERVAL {
+            health.last_stats = Instant::now();
+            self.log_stats("relay stats");
+        }
+    }
+
+    fn log_stats(&self, what: &str) {
+        let s = &self.shared;
+        let io = &s.io;
+        info!(
+            "{what}: captured {} packets (dropped {}, capture queue overflow {}), injected {} \
+             (errors {}, last error {}), {} flows open",
+            s.counters.captured.get(),
+            s.counters.dropped_total(),
+            io.capture_overflow.load(Ordering::Relaxed),
+            io.injected.load(Ordering::Relaxed),
+            io.inject_errors.load(Ordering::Relaxed),
+            io.last_inject_error.load(Ordering::Relaxed),
+            s.flows.total(),
+        );
+        for line in stats::client_lines(&s.clients.snapshot(), |ip| s.flows.active(ip)) {
+            info!("  {line}");
+        }
+        debug!("relay counters: {}", s.counters.breakdown());
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.log_stats("relay stopped");
+    }
+}
+
+fn finish_tcp(client: &SocketAddr, dst: SocketAddr, result: std::io::Result<(u64, u64)>) {
+    match result {
+        Ok((up, down)) => debug!(%client, %dst, up, down, "tcp flow closed"),
+        Err(e) => debug!(%client, %dst, "tcp flow ended: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use dhcproto::{
+        v4::{DhcpOption, MessageType, OptionCode},
+        Encodable,
+    };
+    use etherparse::{PacketBuilder, SlicedPacket, TransportSlice};
+    use tokio::{net::UdpSocket, time::timeout};
+
+    use super::*;
+    use crate::dhcp::{ClientFilter, Params, Pool};
+
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
+    const STEP: Duration = Duration::from_secs(5);
+
+    struct Fixture {
+        relay: Relay,
+        engine: Engine,
+        lease_path: std::path::PathBuf,
+        capture: mpsc::Sender<Vec<u8>>,
+        injected: mpsc::Receiver<Vec<u8>>,
+        io: Arc<WireIo>,
+    }
+
+    fn fixture(dns: Dns, dhcp: DhcpMode) -> Fixture {
+        let subnet = Subnet::parse("192.168.137.0/24").unwrap();
+        let (capture, rx) = mpsc::channel(64);
+        let (tx, injected) = mpsc::channel(64);
+        let io = Arc::new(WireIo::default());
+        let wire = Wire {
+            rx,
+            tx,
+            io: io.clone(),
+        };
+        let relay = Relay::new(
+            wire,
+            None,
+            RelayConfig {
+                gateway: GATEWAY,
+                subnet,
+                dhcp,
+                udp_idle: Duration::from_secs(30),
+                own_addrs: HashSet::new(),
+            },
+            Arc::new(dns),
+        )
+        .unwrap();
+        let pool = Pool::new(
+            Ipv4Addr::new(192, 168, 137, 10),
+            Ipv4Addr::new(192, 168, 137, 20),
+            GATEWAY,
+            12,
+        );
+        let params = Params {
+            server_ip: GATEWAY,
+            mask: subnet.mask(),
+            broadcast: subnet.broadcast(),
+        };
+        let engine = Engine::new(params, pool, ClientFilter::default());
+        let lease_path = std::env::temp_dir().join(format!(
+            "tetherlink-relay-test-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        Fixture {
+            relay,
+            engine,
+            lease_path,
+            capture,
+            injected,
+            io,
+        }
+    }
+
+    fn no_dns() -> Dns {
+        Dns::new(Vec::new)
+    }
+
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
+
+    fn dhcp_packet(kind: MessageType, requested: Option<Ipv4Addr>) -> Vec<u8> {
+        let unset = Ipv4Addr::UNSPECIFIED;
+        let mut message = Message::new_with_id(0x1234, unset, unset, unset, unset, &MAC);
+        message.opts_mut().insert(DhcpOption::MessageType(kind));
+        if let Some(ip) = requested {
+            message
+                .opts_mut()
+                .insert(DhcpOption::RequestedIpAddress(ip));
+            message
+                .opts_mut()
+                .insert(DhcpOption::ServerIdentifier(GATEWAY));
+        }
+        packet::build_udp(
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 67),
+            &message.to_vec().unwrap(),
+        )
+    }
+
+    fn dhcp_reply(packet: &[u8]) -> Message {
+        let ip = packet::parse_ipv4(packet).unwrap();
+        assert_eq!(ip.src, GATEWAY);
+        assert_eq!(ip.dst, Ipv4Addr::BROADCAST);
+        assert_eq!(packet::checksum(&[&packet[..20]]), 0);
+        assert_eq!(&ip.payload[..4], &[0, 67, 0, 68], "ports 67 -> 68");
+        let payload = packet::udp_payload(ip.payload).unwrap();
+        assert!(payload.len() >= 300, "padded to the BOOTP minimum");
+        Message::from_bytes(payload).unwrap()
+    }
+
+    async fn recv(injected: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        timeout(STEP, injected.recv()).await.unwrap().unwrap()
+    }
+
+    /// DHCP discover and request over the capture; returns the leased address.
+    async fn lease(f: &mut Fixture) -> Ipv4Addr {
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let address = {
+            let driver = async {
+                capture
+                    .send(dhcp_packet(MessageType::Discover, None))
+                    .await
+                    .unwrap();
+                let offer = dhcp_reply(&recv(injected).await);
+                assert_eq!(offer.opts().msg_type(), Some(MessageType::Offer));
+                let address = offer.yiaddr();
+                capture
+                    .send(dhcp_packet(MessageType::Request, Some(address)))
+                    .await
+                    .unwrap();
+                let ack = dhcp_reply(&recv(injected).await);
+                assert_eq!(ack.opts().msg_type(), Some(MessageType::Ack));
+                assert_eq!(ack.yiaddr(), address);
+                address
+            };
+            tokio::select! {
+                result = f.relay.run(&mut f.engine, &f.lease_path) => panic!("relay ended: {result:?}"),
+                out = driver => out,
+            }
+        };
+        assert!(f.engine.permits(address, dhcp::now_secs()));
+        address
+    }
+
+    fn cleanup(f: &Fixture) {
+        let _ = std::fs::remove_file(&f.lease_path);
+    }
+
+    #[tokio::test]
+    async fn dhcp_over_the_capture_leases_an_address_and_answers_by_broadcast() {
+        let mut f = fixture(no_dns(), DhcpMode::Tetherlink);
+        let address = lease(&mut f).await;
+        assert_eq!(address, Ipv4Addr::new(192, 168, 137, 10));
+        let message = {
+            // The reply carries the usual configuration.
+            let capture = f.capture.clone();
+            let injected = &mut f.injected;
+            let driver = async {
+                capture
+                    .send(dhcp_packet(MessageType::Discover, None))
+                    .await
+                    .unwrap();
+                dhcp_reply(&recv(injected).await)
+            };
+            drive_with(&mut f.relay, &mut f.engine, &f.lease_path, driver).await
+        };
+        assert_eq!(
+            message.opts().get(OptionCode::Router),
+            Some(&DhcpOption::Router(vec![GATEWAY]))
+        );
+        assert_eq!(f.relay.shared.counters.dhcp.get(), 3);
+        // The lease was written out.
+        assert!(f.lease_path.is_file());
+        cleanup(&f);
+    }
+
+    async fn drive_with<T>(
+        relay: &mut Relay,
+        engine: &mut Engine,
+        lease_path: &Path,
+        driver: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::select! {
+            result = relay.run(engine, lease_path) => panic!("relay ended: {result:?}"),
+            out = driver => out,
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_answers_ping_after_a_lease() {
+        let mut f = fixture(no_dns(), DhcpMode::Tetherlink);
+        let client = lease(&mut f).await;
+        let mut request = Vec::new();
+        PacketBuilder::ipv4(client.octets(), GATEWAY.octets(), 64)
+            .icmpv4_echo_request(0x42, 7)
+            .write(&mut request, b"tetherlink")
+            .unwrap();
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let reply = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(request).await.unwrap();
+            recv(injected).await
+        })
+        .await;
+        let ip = packet::parse_ipv4(&reply).unwrap();
+        assert_eq!(
+            (ip.src, ip.dst, ip.protocol),
+            (GATEWAY, client, packet::PROTO_ICMP)
+        );
+        assert_eq!(packet::checksum(&[&reply[..20]]), 0);
+        assert_eq!(packet::checksum(&[ip.payload]), 0);
+        assert_eq!(ip.payload[0], 0, "echo reply");
+        assert_eq!(&ip.payload[4..8], &[0, 0x42, 0, 7]);
+        assert_eq!(&ip.payload[8..], b"tetherlink");
+        assert_eq!(f.relay.shared.counters.icmp.get(), 1);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn dns_over_udp_is_forwarded_whatever_the_destination() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                reply.extend_from_slice(b"answer");
+                let _ = server.send_to(&reply, from).await;
+            }
+        });
+        let dns = Dns::for_test(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
+        let mut f = fixture(dns, DhcpMode::Tetherlink);
+        let client = lease(&mut f).await;
+
+        let mut query = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(&[3, b'w', b'w', b'w', 0, 0, 1, 0, 1]);
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(client.octets(), [203, 0, 113, 8], 64)
+            .udp(40001, 53)
+            .write(&mut packet, &query)
+            .unwrap();
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let reply = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(packet).await.unwrap();
+            recv(injected).await
+        })
+        .await;
+        let sliced = SlicedPacket::from_ip(&reply).unwrap();
+        let Some(TransportSlice::Udp(udp)) = sliced.transport else {
+            panic!("expected UDP");
+        };
+        assert_eq!((udp.source_port(), udp.destination_port()), (53, 40001));
+        let ip = packet::parse_ipv4(&reply).unwrap();
+        assert_eq!((ip.src, ip.dst), (Ipv4Addr::new(203, 0, 113, 8), client));
+        assert_eq!(&udp.payload()[..2], &[0xab, 0xcd]);
+        assert!(udp.payload().ends_with(b"answer"));
+        assert_eq!(f.relay.shared.counters.dns_udp.get(), 1);
+        cleanup(&f);
+    }
+
+    /// The TCP segment in an injected packet: (flags as (syn, ack), seq, ack number, payload).
+    fn tcp_segment(packet: &[u8]) -> (bool, bool, u32, u32, Vec<u8>) {
+        let sliced = SlicedPacket::from_ip(packet).unwrap();
+        let Some(TransportSlice::Tcp(tcp)) = sliced.transport else {
+            panic!("expected TCP");
+        };
+        (
+            tcp.syn(),
+            tcp.ack(),
+            tcp.sequence_number(),
+            tcp.acknowledgment_number(),
+            tcp.payload().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_is_terminated_and_relayed_from_this_pc() {
+        // DNS over TCP, forwarded to a local server, exercises the whole TCP
+        // path (handshake in the stack, data, relay socket) without leaving
+        // the machine.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 5];
+            tokio::io::AsyncReadExt::read_exact(&mut socket, &mut request)
+                .await
+                .unwrap();
+            assert_eq!(&request, b"hello");
+            tokio::io::AsyncWriteExt::write_all(&mut socket, b"world")
+                .await
+                .unwrap();
+            // Keep the connection open until the test is done.
+            tokio::time::sleep(STEP).await;
+        });
+        let dns = Dns::for_test(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], port);
+        let mut f = fixture(dns, DhcpMode::Tetherlink);
+        let client = lease(&mut f).await;
+
+        let segment = |seq: u32, ack: Option<u32>, syn: bool, payload: &[u8]| {
+            let mut builder = PacketBuilder::ipv4(client.octets(), [203, 0, 113, 9], 64)
+                .tcp(50000, 53, seq, 8192);
+            if syn {
+                builder = builder.syn();
+            }
+            if let Some(ack) = ack {
+                builder = builder.ack(ack);
+            }
+            let mut out = Vec::new();
+            builder.write(&mut out, payload).unwrap();
+            out
+        };
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let data = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(segment(1000, None, true, &[])).await.unwrap();
+            let (syn, ack, server_seq, ack_number, _) = tcp_segment(&recv(injected).await);
+            assert!(syn && ack, "SYN-ACK expected");
+            assert_eq!(ack_number, 1001);
+            capture
+                .send(segment(
+                    1001,
+                    Some(server_seq.wrapping_add(1)),
+                    false,
+                    b"hello",
+                ))
+                .await
+                .unwrap();
+            // Packets for the client until the relayed answer arrives.
+            loop {
+                let (_, _, _, _, payload) = tcp_segment(&recv(injected).await);
+                if !payload.is_empty() {
+                    return payload;
+                }
+            }
+        })
+        .await;
+        assert_eq!(data, b"world");
+        assert_eq!(f.relay.shared.counters.dns_tcp.get(), 1);
+        assert_eq!(f.relay.shared.flows.active(client), 1);
+        let clients = f.relay.shared.clients.snapshot();
+        assert_eq!(clients.len(), 1);
+        assert!(clients[0].1.down_bytes > 0 && clients[0].1.up_bytes > 0);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn clients_without_a_lease_are_dropped_in_tetherlink_mode() {
+        let mut f = fixture(no_dns(), DhcpMode::Tetherlink);
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([192, 168, 137, 99], [198, 51, 100, 7], 64)
+            .tcp(50000, 443, 1, 8192)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(syn).await.unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "nothing may be sent back");
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.dropped(classify::Reason::NotLeased).get(), 1);
+        assert_eq!(counters.tcp_flows.get(), 0);
+        // The attempt still counts as the client's first packet.
+        assert_eq!(f.relay.shared.clients.snapshot().len(), 1);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn windows_mode_relays_without_leases_and_ignores_dhcp() {
+        let mut f = fixture(no_dns(), DhcpMode::Windows);
+        let mut ping = Vec::new();
+        PacketBuilder::ipv4([192, 168, 137, 92], GATEWAY.octets(), 64)
+            .icmpv4_echo_request(1, 1)
+            .write(&mut ping, b"x")
+            .unwrap();
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let reply = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(ping).await.unwrap();
+            recv(injected).await
+        })
+        .await;
+        assert_eq!(
+            packet::parse_ipv4(&reply).unwrap().dst,
+            Ipv4Addr::new(192, 168, 137, 92)
+        );
+        assert_eq!(f.relay.shared.counters.dhcp.get(), 0);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn relay_ends_with_the_reason_when_the_capture_stops() {
+        let f = fixture(no_dns(), DhcpMode::Tetherlink);
+        *f.io.stop_reason.lock().unwrap() = Some("WinDivertRecv failed: test".into());
+        let Fixture {
+            mut relay,
+            mut engine,
+            lease_path,
+            capture,
+            ..
+        } = f;
+        // The capture thread ending closes its end of the channel.
+        drop(capture);
+        let err = relay.run(&mut engine, &lease_path).await.unwrap_err();
+        assert!(err.to_string().contains("packet capture stopped"), "{err}");
+        assert!(
+            err.to_string().contains("WinDivertRecv failed: test"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_dhcp_is_ignored() {
+        let mut f = fixture(no_dns(), DhcpMode::Tetherlink);
+        let junk = packet::build_udp(
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 67),
+            b"not dhcp",
+        );
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let silent = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(junk).await.unwrap();
+            timeout(Duration::from_millis(200), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silent);
+        assert_eq!(f.relay.shared.counters.dhcp.get(), 1);
+        cleanup(&f);
+    }
+}
