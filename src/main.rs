@@ -10,6 +10,7 @@ mod config;
 mod dhcp;
 mod divert;
 mod dns;
+mod forwarding;
 mod hotspot;
 mod mac;
 mod netif;

@@ -20,6 +20,17 @@ lease_hours = 12
 #   not apply.
 mode = "tetherlink"
 
+[capture]
+# "local" (default): tetherlink tries the packet capture without changing any
+#   system setting.
+# "forward": tetherlink temporarily enables IP forwarding on the hotspot
+#   interface only (nothing else, and not the global setting) and also captures
+#   the packets Windows would forward. Every forwarded packet is taken by
+#   tetherlink; nothing is forwarded by Windows itself. The setting is
+#   restored on exit (and at the next start, if tetherlink was killed).
+#   Try this if clients get an address but have no internet access.
+mode = "local"
+
 [udp]
 # A relayed UDP flow with no traffic in either direction for this long is closed
 idle_timeout_secs = 60

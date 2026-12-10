@@ -16,6 +16,8 @@ pub struct Config {
     #[serde(default)]
     pub dhcp: Dhcp,
     #[serde(default)]
+    pub capture: Capture,
+    #[serde(default)]
     pub clients: Clients,
 }
 
@@ -89,6 +91,28 @@ pub enum DhcpMode {
 pub struct Dhcp {
     #[serde(default)]
     pub mode: DhcpMode,
+}
+
+/// How the clients' packets are taken from Windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// Capture the packets addressed to this PC, without changing any system
+    /// setting.
+    #[default]
+    Local,
+    /// Also capture the packets Windows would forward, which needs IP
+    /// forwarding enabled on the hotspot interface (and on it only) while
+    /// tetherlink runs. Every such packet is taken by tetherlink, so Windows
+    /// itself forwards nothing.
+    Forward,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    #[serde(default)]
+    pub mode: CaptureMode,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -298,6 +322,19 @@ mod tests {
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
         assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
+        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+    }
+
+    #[test]
+    fn capture_mode_is_parsed_and_validated() {
+        let cfg = Config::parse(&with_network("[capture]\nmode = \"forward\"\n")).unwrap();
+        assert_eq!(cfg.capture.mode, CaptureMode::Forward);
+        let cfg = Config::parse(&with_network("[capture]\nmode = \"local\"\n")).unwrap();
+        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        assert!(Config::parse(&with_network("[capture]\nmode = \"other\"\n")).is_err());
+        assert!(Config::parse(&with_network("[capture]\nbogus = 1\n")).is_err());
     }
 
     #[test]

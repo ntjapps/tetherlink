@@ -89,7 +89,7 @@ logs a summary with packet counts and the bytes and flows per device; set
 `RUST_LOG=debug` to see the packet counts by kind and by reason for dropping.
 
 If Windows stops the access point, or the packet capture fails, tetherlink
-tears the whole setup down (capture first, then the relay, the adapter
+tears the whole setup down (the capture first, then the relay, the adapter
 address and the access point) and rebuilds it after 2, 4, 8, 16 and 30
 seconds, and gives up after five failed attempts in a row. Leases are kept
 across rebuilds.
@@ -113,6 +113,29 @@ across rebuilds.
   own sharing service hands out the addresses; every packet from the hotspot
   subnet is relayed. The client list and `clients.allow`/`block` do not apply.
 
+### Capture mode
+
+`capture.mode` in the config file decides how packets that are addressed to
+other hosts reach tetherlink:
+
+- `"local"` (default): tetherlink tries the packet capture without changing
+  any system setting.
+- `"forward"`: tetherlink temporarily enables IP forwarding on the hotspot
+  interface only (not on any other interface, and not the global setting) and
+  captures the forwarded packets as well. All of them are taken by tetherlink
+  and relayed like in `"local"` mode; Windows itself forwards nothing. The
+  setting is put back when tetherlink exits, also when the hotspot fails and
+  is rebuilt. If tetherlink is killed without a chance to clean up, the next
+  `tetherlink start` restores it first (a small `tetherlink-forwarding.json`
+  next to the lease file records this while forwarding is on).
+
+Start with `"local"`; if devices get an address but have no internet access
+(see Troubleshooting), try `"forward"`. The policy is the same in both modes:
+which devices are relayed, and which destinations are refused (this PC,
+other devices on the hotspot). In `"forward"` mode the forwarded packets are
+selected by their source address, the hotspot subnet; a device that sends
+packets with a source address outside it is not covered.
+
 If the PC is also connected to Wi-Fi, the hotspot shares that radio and runs
 on the same band and channel; devices that only support 2.4 GHz cannot join a
 5 GHz hotspot.
@@ -134,7 +157,8 @@ than the PC (that is what makes the relay work); if tetherlink reports that
 clients were heard but no packet for another host was captured, Windows does
 not hand those packets to the capture driver on this system. Please open an
 issue with the log, and try `dhcp.mode = "windows"` only if the device does
-not get an address at all.
+not get an address at all. Setting `capture.mode = "forward"` is the other
+thing to try.
 
 ## Building
 

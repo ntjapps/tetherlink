@@ -3,10 +3,12 @@
 //!
 //! The work is split into sessions. A session is everything that depends on
 //! one running access point: the publisher, the address on its adapter and the
-//! packet capture with the relay. When Windows takes the access point away or
-//! the capture dies, the session is torn down completely (capture first, then
-//! the relay's tasks, then the address, then the access point) and a new one is
-//! built after a backoff. The lease book outlives sessions.
+//! packet capture with the relay (and, with `capture.mode = "forward"`, IP
+//! forwarding on the hotspot interface). When Windows takes the access point
+//! away or the capture dies, the session is torn down completely (forwarding
+//! is restored, the capture stops, then the relay's tasks end, then the
+//! address and the access point go) and a new one is built after a backoff.
+//! The lease book outlives sessions.
 
 use std::{
     collections::HashSet,
@@ -22,10 +24,11 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
 use crate::{
-    config::{Config, DhcpMode, Subnet},
+    config::{CaptureMode, Config, DhcpMode, Subnet},
     dhcp::{self, ClientFilter, Engine, Params, Pool},
     divert,
     dns::{self, Dns},
+    forwarding::{self, SystemInterfaces},
     hotspot::{Hotspot, RestartPolicy},
     netif,
     relay::{Relay, RelayConfig},
@@ -51,6 +54,11 @@ async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
     // Registered first and raced against the whole startup and run, so a stop
     // request at any point still unwinds through every cleanup guard.
     let mut shutdown = Shutdown::new()?;
+
+    // A run that was killed in forward mode may have left forwarding enabled.
+    if let Err(e) = forwarding::recover(&SystemInterfaces, &forwarding::marker_path(&lease_path)) {
+        warn!("could not restore IP forwarding left on by an earlier run: {e:#}");
+    }
 
     let subnet = cfg.network.subnet()?;
     let mut engine = build_engine(cfg, subnet, &lease_path)?;
@@ -174,8 +182,8 @@ async fn session(
     let _address = netif::assign_address(&adapter, gateway, subnet.prefix)?;
 
     let own_addrs = own_addresses(&netif::list_adapters()?, &adapter);
-    let filter = divert::capture_filter(adapter.if_index, subnet, cfg.dhcp.mode);
-    let (wire, capture) = divert::open(&filter)?;
+    let filters = divert::Filters::new(cfg.capture.mode, adapter.if_index, subnet, cfg.dhcp.mode);
+    let (wire, capture) = divert::open(&filters, adapter.if_index)?;
     let dns = Arc::new(Dns::new({
         let hotspot_if = adapter.if_index;
         move || dns::system_servers(hotspot_if, gateway)
@@ -193,11 +201,34 @@ async fn session(
             gateway,
             subnet,
             dhcp: cfg.dhcp.mode,
+            capture: cfg.capture.mode,
             udp_idle: Duration::from_secs(cfg.udp.idle_timeout_secs),
             own_addrs,
         },
         dns,
     )?;
+
+    // Declared after the relay, so it is dropped before it: forwarding is
+    // restored first, then the capture stops. It is enabled only now that the
+    // capture is running, so no forwarded packet can slip past it.
+    let _forwarding = match cfg.capture.mode {
+        CaptureMode::Local => {
+            info!("capture mode \"local\": no system setting is changed");
+            None
+        }
+        CaptureMode::Forward => {
+            info!(
+                "capture mode \"forward\": IP forwarding is enabled on the hotspot interface \
+                 only and restored on exit; every forwarded packet is taken by tetherlink"
+            );
+            Some(forwarding::Guard::enable(
+                SystemInterfaces,
+                adapter.luid,
+                adapter.if_index,
+                &forwarding::marker_path(lease_path),
+            )?)
+        }
+    };
 
     match cfg.dhcp.mode {
         DhcpMode::Tetherlink => info!(
