@@ -2,4 +2,5 @@
 /dist
 # Local runtime config: never commit (may hold network names/passwords)
 /tetherlink.toml
+/tetherlink-leases.json*
 *.log

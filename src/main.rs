@@ -1,12 +1,18 @@
 //! tetherlink: host a Wi-Fi hotspot on Windows and share the PC's own
 //! connection through a user-space network stack.
 //!
-//! Stage 1 scaffold: CLI and config only. Hotspot, packet capture, DHCP,
-//! DNS and TCP/UDP relaying are added in later stages (see README).
+//! Stage 1: hotspot, DHCP and the CLI. Packet capture, DNS and TCP/UDP
+//! relaying are added in later stages (see README).
 
-// Config fields are only printed for now; the networking stages read them.
-#[allow(dead_code)]
+mod clients;
 mod config;
+mod dhcp;
+// Only the pure restart policy is used off Windows (by its tests).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hotspot;
+mod mac;
+mod netif;
+mod start;
 
 use std::path::PathBuf;
 
@@ -26,13 +32,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start the hotspot and relay
+    /// Start the hotspot and relay (run as administrator; Ctrl+C stops it)
     Start,
     /// Stop a running instance
     Stop,
     /// Show hotspot and relay status
     Status,
-    /// List connected clients
+    /// List clients with an active DHCP lease
     Clients,
     /// Disconnect a client by MAC address
     Kick { mac: String },
@@ -56,11 +62,10 @@ fn main() -> Result<()> {
             println!("{cfg:#?}");
             Ok(())
         }
-        Command::Start
-        | Command::Stop
-        | Command::Status
-        | Command::Clients
-        | Command::Kick { .. }
-        | Command::Probe => bail!("not implemented yet"),
+        Command::Start => start::run(&cli.config),
+        Command::Clients => clients::run(&cli.config),
+        Command::Stop | Command::Status | Command::Kick { .. } | Command::Probe => {
+            bail!("not implemented yet")
+        }
     }
 }

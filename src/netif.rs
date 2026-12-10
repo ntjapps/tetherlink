@@ -1,0 +1,420 @@
+//! Network interface helpers: finding the hotspot's virtual adapter, giving it
+//! the gateway address, and a few Windows environment checks.
+
+use std::{net::Ipv4Addr, time::Duration};
+
+use anyhow::{bail, Result};
+use tokio::time::{sleep, Instant};
+use tracing::debug;
+
+#[cfg(not(windows))]
+pub use other::{ensure_elevated, ics_service_running, list_adapters, AddressGuard};
+#[cfg(windows)]
+pub use win::{ensure_elevated, ics_service_running, list_adapters, AddressGuard};
+
+/// Lower-cased fragment of the description Windows gives the AP's adapter
+/// ("Microsoft Wi-Fi Direct Virtual Adapter", numbered when there are several).
+const HOTSPOT_ADAPTER_MARKER: &str = "wi-fi direct virtual adapter";
+const ADAPTER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub if_index: u32,
+    pub luid: u64,
+    pub name: String,
+    pub description: String,
+    pub oper_up: bool,
+    /// Configured IPv4 addresses with their prefix length.
+    pub ipv4: Vec<(Ipv4Addr, u8)>,
+}
+
+impl AdapterInfo {
+    fn is_wifi_direct(&self) -> bool {
+        self.description
+            .to_lowercase()
+            .contains(HOTSPOT_ADAPTER_MARKER)
+    }
+
+    pub fn has_address(&self, ip: Ipv4Addr) -> bool {
+        self.ipv4.iter().any(|(addr, _)| *addr == ip)
+    }
+}
+
+/// Pick the hotspot adapter from the current adapter list: a Wi-Fi Direct
+/// virtual adapter that is up, preferring one that was not up before the
+/// hotspot started, then the highest interface index.
+pub fn pick_hotspot_adapter<'a>(
+    before: &[AdapterInfo],
+    now: &'a [AdapterInfo],
+) -> Option<&'a AdapterInfo> {
+    now.iter()
+        .filter(|a| a.is_wifi_direct() && a.oper_up)
+        .max_by_key(|a| {
+            let was_up = before.iter().any(|b| b.luid == a.luid && b.oper_up);
+            (!was_up, a.if_index)
+        })
+}
+
+/// Poll until the hotspot's adapter is up. `before` is the adapter list taken
+/// before the hotspot was started.
+pub async fn wait_for_hotspot_adapter(
+    before: &[AdapterInfo],
+    timeout: Duration,
+) -> Result<AdapterInfo> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = list_adapters()?;
+        if let Some(adapter) = pick_hotspot_adapter(before, &now) {
+            return Ok(adapter.clone());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "no Wi-Fi Direct virtual adapter came up within {} seconds",
+                timeout.as_secs()
+            );
+        }
+        debug!("hotspot adapter not up yet");
+        sleep(ADAPTER_POLL_INTERVAL).await;
+    }
+}
+
+/// Give `adapter` the address `ip/prefix`. Returns `None` when it already has
+/// the address; otherwise a guard that removes the address again when dropped.
+pub fn assign_address(
+    adapter: &AdapterInfo,
+    ip: Ipv4Addr,
+    prefix: u8,
+) -> Result<Option<AddressGuard>> {
+    if adapter.has_address(ip) {
+        return Ok(None);
+    }
+    AddressGuard::add(adapter, ip, prefix)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::net::Ipv4Addr;
+
+    use anyhow::{bail, Result};
+    use tracing::{debug, info, warn};
+    use windows::{
+        core::{w, PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS},
+            NetworkManagement::{
+                IpHelper::{
+                    CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, GetAdaptersAddresses,
+                    InitializeUnicastIpAddressEntry, GAA_FLAG_SKIP_ANYCAST,
+                    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+                    IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_UNICASTIPADDRESS_ROW,
+                },
+                Ndis::{IfOperStatusUp, NET_LUID_LH},
+            },
+            Networking::WinSock::{
+                IpDadStatePreferred, IpPrefixOriginManual, NlsoManual, AF_INET, IN_ADDR, IN_ADDR_0,
+                SOCKADDR_IN,
+            },
+            System::Services::{
+                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+                SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+            },
+            UI::Shell::IsUserAnAdmin,
+        },
+    };
+
+    use super::AdapterInfo;
+
+    pub fn ensure_elevated() -> Result<()> {
+        // SAFETY: takes no arguments and only inspects the current token.
+        if unsafe { IsUserAnAdmin() }.as_bool() {
+            Ok(())
+        } else {
+            bail!("tetherlink must run as administrator: start it from an elevated terminal")
+        }
+    }
+
+    /// True if the Internet Connection Sharing service is running. ICS (also
+    /// used by Windows' own Mobile Hotspot) runs its own DHCP server on
+    /// 192.168.137.0/24, which clashes with ours.
+    pub fn ics_service_running() -> bool {
+        // SAFETY: plain service-control-manager calls; every handle that is
+        // opened is closed before returning.
+        unsafe {
+            let Ok(manager) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            else {
+                return false;
+            };
+            let running = match OpenServiceW(manager, w!("SharedAccess"), SERVICE_QUERY_STATUS) {
+                Ok(service) => {
+                    let mut status = SERVICE_STATUS::default();
+                    let queried = QueryServiceStatus(service, &mut status).is_ok();
+                    let _ = CloseServiceHandle(service);
+                    queried && status.dwCurrentState == SERVICE_RUNNING
+                }
+                Err(_) => false,
+            };
+            let _ = CloseServiceHandle(manager);
+            running
+        }
+    }
+
+    /// Enumerate IPv4-capable adapters.
+    pub fn list_adapters() -> Result<Vec<AdapterInfo>> {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        for _ in 0..5 {
+            // u64 elements give the 8-byte alignment the structures need.
+            let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+            let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            // SAFETY: `first` points at a zeroed buffer of at least `size` bytes.
+            let rc = unsafe {
+                GetAdaptersAddresses(u32::from(AF_INET.0), flags, None, Some(first), &mut size)
+            };
+            if rc == ERROR_BUFFER_OVERFLOW.0 {
+                // `size` now holds the required length; try again.
+                continue;
+            }
+            if rc != ERROR_SUCCESS.0 {
+                bail!("GetAdaptersAddresses failed with error {rc}");
+            }
+            // SAFETY: the call succeeded, so `first` heads a valid list that
+            // lives in `buffer` until the end of this iteration.
+            return Ok(unsafe { read_adapters(first) });
+        }
+        bail!("GetAdaptersAddresses kept asking for a larger buffer")
+    }
+
+    /// # Safety
+    /// `first` must head a list returned by `GetAdaptersAddresses` whose
+    /// backing buffer outlives this call.
+    unsafe fn read_adapters(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<AdapterInfo> {
+        let mut adapters = Vec::new();
+        let mut current = first;
+        while !current.is_null() {
+            let a = unsafe { &*current };
+            adapters.push(AdapterInfo {
+                if_index: unsafe { a.Anonymous1.Anonymous.IfIndex },
+                luid: unsafe { a.Luid.Value },
+                name: unsafe { pwstr_to_string(a.FriendlyName) },
+                description: unsafe { pwstr_to_string(a.Description) },
+                oper_up: a.OperStatus == IfOperStatusUp,
+                ipv4: unsafe { read_ipv4(a.FirstUnicastAddress) },
+            });
+            current = a.Next;
+        }
+        adapters
+    }
+
+    /// # Safety
+    /// `first` must be null or head a valid unicast address list.
+    unsafe fn read_ipv4(first: *const IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<(Ipv4Addr, u8)> {
+        let mut addrs = Vec::new();
+        let mut current = first;
+        while !current.is_null() {
+            let u = unsafe { &*current };
+            let sockaddr = u.Address.lpSockaddr;
+            if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
+                let sin = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+                let raw = unsafe { sin.sin_addr.S_un.S_addr };
+                addrs.push((Ipv4Addr::from(raw.to_ne_bytes()), u.OnLinkPrefixLength));
+            }
+            current = u.Next;
+        }
+        addrs
+    }
+
+    /// # Safety
+    /// `text` must be null or point at a NUL-terminated UTF-16 string.
+    unsafe fn pwstr_to_string(text: PWSTR) -> String {
+        if text.is_null() {
+            String::new()
+        } else {
+            unsafe { text.to_string() }.unwrap_or_default()
+        }
+    }
+
+    fn unicast_row(luid: u64, if_index: u32, ip: Ipv4Addr, prefix: u8) -> MIB_UNICASTIPADDRESS_ROW {
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        // SAFETY: `row` is a valid, writable MIB_UNICASTIPADDRESS_ROW.
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.Address.Ipv4 = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(ip.octets()),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        row.InterfaceLuid = NET_LUID_LH { Value: luid };
+        row.InterfaceIndex = if_index;
+        row.OnLinkPrefixLength = prefix;
+        row.PrefixOrigin = IpPrefixOriginManual;
+        row.SuffixOrigin = NlsoManual;
+        row.DadState = IpDadStatePreferred;
+        row.ValidLifetime = u32::MAX;
+        row.PreferredLifetime = u32::MAX;
+        row
+    }
+
+    /// An IPv4 address added by tetherlink; removed again on drop.
+    pub struct AddressGuard {
+        luid: u64,
+        if_index: u32,
+        ip: Ipv4Addr,
+        prefix: u8,
+    }
+
+    impl AddressGuard {
+        pub(super) fn add(adapter: &AdapterInfo, ip: Ipv4Addr, prefix: u8) -> Result<Option<Self>> {
+            let row = unicast_row(adapter.luid, adapter.if_index, ip, prefix);
+            // SAFETY: `row` is fully initialised.
+            let err = unsafe { CreateUnicastIpAddressEntry(&row) };
+            if err == ERROR_OBJECT_ALREADY_EXISTS {
+                debug!(%ip, "address already present on the hotspot adapter");
+                return Ok(None);
+            }
+            if err != ERROR_SUCCESS {
+                bail!(
+                    "adding {ip}/{prefix} to the hotspot adapter failed (error {})",
+                    err.0
+                );
+            }
+            info!(%ip, prefix, "assigned gateway address to the hotspot adapter");
+            Ok(Some(Self {
+                luid: adapter.luid,
+                if_index: adapter.if_index,
+                ip,
+                prefix,
+            }))
+        }
+    }
+
+    impl Drop for AddressGuard {
+        fn drop(&mut self) {
+            let row = unicast_row(self.luid, self.if_index, self.ip, self.prefix);
+            // SAFETY: `row` is fully initialised.
+            let err = unsafe { DeleteUnicastIpAddressEntry(&row) };
+            if err == ERROR_SUCCESS {
+                info!(ip = %self.ip, "removed gateway address from the hotspot adapter");
+            } else {
+                warn!(ip = %self.ip, error = err.0, "could not remove the gateway address");
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod other {
+    use std::net::Ipv4Addr;
+
+    use anyhow::{bail, Result};
+
+    use super::AdapterInfo;
+
+    pub fn ensure_elevated() -> Result<()> {
+        bail!("tetherlink runs on Windows only")
+    }
+
+    pub fn ics_service_running() -> bool {
+        false
+    }
+
+    pub fn list_adapters() -> Result<Vec<AdapterInfo>> {
+        bail!("tetherlink runs on Windows only")
+    }
+
+    /// Uninhabited: addresses are only ever assigned on Windows.
+    pub enum AddressGuard {}
+
+    impl AddressGuard {
+        pub(super) fn add(_: &AdapterInfo, _: Ipv4Addr, _: u8) -> Result<Option<Self>> {
+            bail!("tetherlink runs on Windows only")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(if_index: u32, desc: &str, up: bool) -> AdapterInfo {
+        AdapterInfo {
+            if_index,
+            luid: u64::from(if_index) << 24,
+            name: format!("Local Area Connection* {if_index}"),
+            description: desc.to_owned(),
+            oper_up: up,
+            ipv4: vec![],
+        }
+    }
+
+    const WFD: &str = "Microsoft Wi-Fi Direct Virtual Adapter";
+
+    #[test]
+    fn ignores_adapters_that_are_not_wifi_direct_or_not_up() {
+        let now = vec![
+            adapter(3, "Intel(R) Wi-Fi 6 AX201", true),
+            adapter(7, WFD, false),
+            adapter(9, "Hyper-V Virtual Ethernet Adapter", true),
+        ];
+        assert!(pick_hotspot_adapter(&[], &now).is_none());
+    }
+
+    #[test]
+    fn matches_numbered_adapter_case_insensitively() {
+        let now = vec![adapter(
+            12,
+            "MICROSOFT WI-FI DIRECT VIRTUAL ADAPTER #3",
+            true,
+        )];
+        assert_eq!(pick_hotspot_adapter(&[], &now).unwrap().if_index, 12);
+    }
+
+    #[test]
+    fn prefers_adapter_that_came_up_after_start() {
+        let before = vec![adapter(7, WFD, true), adapter(8, WFD, false)];
+        let now = vec![adapter(7, WFD, true), adapter(8, WFD, true)];
+        assert_eq!(pick_hotspot_adapter(&before, &now).unwrap().if_index, 8);
+    }
+
+    #[test]
+    fn prefers_brand_new_adapter_over_existing_one() {
+        let before = vec![adapter(7, WFD, true)];
+        let now = vec![adapter(7, WFD, true), adapter(15, WFD, true)];
+        assert_eq!(pick_hotspot_adapter(&before, &now).unwrap().if_index, 15);
+    }
+
+    #[test]
+    fn falls_back_to_one_that_was_already_up() {
+        let before = vec![adapter(7, WFD, true)];
+        let now = before.clone();
+        assert_eq!(pick_hotspot_adapter(&before, &now).unwrap().if_index, 7);
+    }
+
+    #[test]
+    fn highest_index_wins_among_equals() {
+        let now = vec![adapter(7, WFD, true), adapter(11, WFD, true)];
+        assert_eq!(pick_hotspot_adapter(&[], &now).unwrap().if_index, 11);
+    }
+
+    #[test]
+    fn has_address_checks_configured_ipv4() {
+        let mut a = adapter(7, WFD, true);
+        let gw = Ipv4Addr::new(192, 168, 137, 1);
+        assert!(!a.has_address(gw));
+        a.ipv4.push((Ipv4Addr::new(169, 254, 3, 4), 16));
+        assert!(!a.has_address(gw));
+        a.ipv4.push((gw, 24));
+        assert!(a.has_address(gw));
+        assert!(assign_address(&a, gw, 24).unwrap().is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_reports_unsupported() {
+        assert!(list_adapters().is_err());
+        assert!(ensure_elevated().is_err());
+    }
+}
