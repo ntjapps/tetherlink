@@ -4,7 +4,7 @@
 //! configuring has no IP address and cannot be ARPed, so unicasting to it is
 //! not reliable.
 
-use std::{io::ErrorKind, net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{convert::Infallible, io::ErrorKind, net::Ipv4Addr, path::Path, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use dhcproto::{
@@ -55,6 +55,11 @@ impl Engine {
         }
     }
 
+    /// Saving the leases failed: have the next `changed_leases` hand them out again.
+    pub fn leases_not_saved(&mut self) {
+        self.pool.mark_dirty();
+    }
+
     /// Process one client message; `Some` is the reply to broadcast.
     pub fn handle(&mut self, req: &Message, now: u64) -> Option<Message> {
         if req.opcode() != Opcode::BootRequest {
@@ -69,19 +74,11 @@ impl Engine {
             debug!("ignoring DHCP request without an Ethernet hardware address");
             return None;
         };
-        match self.filter.check(mac) {
-            Access::Allowed => {}
-            Access::Blocked => {
-                info!(%mac, ?kind, "ignoring blocked client");
-                return None;
-            }
-            Access::NotAllowed => {
-                info!(%mac, ?kind, "ignoring client that is not on the allow list");
-                return None;
-            }
-        }
-
         let key = client_key(req, mac);
+        let access = self.filter.check(mac);
+        if access != Access::Allowed {
+            return self.refuse(req, mac, &key, kind, access, now);
+        }
         match kind {
             MessageType::Discover => self.on_discover(req, mac, &key, now),
             MessageType::Request => self.on_request(req, mac, &key, now),
@@ -95,13 +92,46 @@ impl Engine {
             }
             MessageType::Decline => {
                 if let Some(ip) = requested_ip(req) {
-                    warn!(%mac, %ip, "client reported address already in use, quarantining it");
-                    self.pool.decline(&key, ip, now);
+                    if self.pool.decline(&key, ip, now) {
+                        warn!(%mac, %ip, "client reported address already in use, quarantining it");
+                    } else {
+                        debug!(%mac, %ip, "ignoring decline for an address the client does not hold");
+                    }
                 }
                 None
             }
             _ => None,
         }
+    }
+
+    /// A blocked client, or one missing from the allow list: it gets nothing,
+    /// loses any lease it holds, and a REQUEST is answered with a NAK so the
+    /// client drops an address it still believes it owns. Allow/block is a
+    /// DHCP-level control only.
+    fn refuse(
+        &mut self,
+        req: &Message,
+        mac: Mac,
+        key: &str,
+        kind: MessageType,
+        access: Access,
+        now: u64,
+    ) -> Option<Message> {
+        let why = match access {
+            Access::Blocked => "blocked",
+            _ => "not on the allow list",
+        };
+        if self.pool.revoke(key, mac, now) {
+            info!(%mac, why, "released the lease of a client that is not permitted");
+        }
+        // A client taking another server's offer is none of our business.
+        let for_us = server_id(req).map_or(true, |server| server == self.params.server_ip);
+        if kind == MessageType::Request && for_us {
+            info!(%mac, why, "refusing request from a client that is not permitted");
+            return Some(self.nak(req, "client is not permitted"));
+        }
+        debug!(%mac, ?kind, why, "ignoring client that is not permitted");
+        None
     }
 
     fn on_discover(&mut self, req: &Message, mac: Mac, key: &str, now: u64) -> Option<Message> {
@@ -154,13 +184,18 @@ impl Engine {
             }
             None => {
                 info!(%mac, %ip, "requested address not available, sending NAK");
-                let mut reply = self.reply(req, MessageType::Nak);
-                reply.set_flags(req.flags().set_broadcast());
-                let text = "requested address is not available".to_owned();
-                reply.opts_mut().insert(DhcpOption::Message(text));
-                Some(reply)
+                Some(self.nak(req, "requested address is not available"))
             }
         }
+    }
+
+    fn nak(&self, req: &Message, text: &str) -> Message {
+        let mut reply = self.reply(req, MessageType::Nak);
+        reply.set_flags(req.flags().set_broadcast());
+        reply
+            .opts_mut()
+            .insert(DhcpOption::Message(text.to_owned()));
+        reply
     }
 
     /// INFORM: the client has its own address and only wants configuration.
@@ -174,8 +209,9 @@ impl Engine {
     fn reply(&self, req: &Message, kind: MessageType) -> Message {
         let server = self.params.server_ip;
         let unset = Ipv4Addr::UNSPECIFIED;
+        // siaddr stays 0: it names the next boot server, which we are not.
         let mut reply =
-            Message::new_with_id(req.xid(), unset, unset, server, req.giaddr(), req.chaddr());
+            Message::new_with_id(req.xid(), unset, unset, unset, req.giaddr(), req.chaddr());
         reply
             .set_opcode(Opcode::BootReply)
             .set_htype(req.htype())
@@ -231,15 +267,45 @@ fn server_id(req: &Message) -> Option<Ipv4Addr> {
     }
 }
 
-/// The client-supplied host name with control characters removed and the
-/// length capped; it is only used for display.
+/// Characters that must not reach the display: control characters, Unicode
+/// format characters (category Cf: bidi overrides and isolates, zero-width
+/// characters, byte-order mark and the like) and line/paragraph separators.
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            u32::from(c),
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
+        )
+}
+
+/// The client-supplied host name with control and format characters removed
+/// and the length capped; it is only used for display.
 fn hostname(req: &Message) -> Option<String> {
     let Some(DhcpOption::Hostname(raw)) = req.opts().get(OptionCode::Hostname) else {
         return None;
     };
     let clean: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !is_unsafe_display_char(c))
         .take(MAX_HOSTNAME_LEN)
         .collect();
     let clean = clean.trim().to_owned();
@@ -254,6 +320,50 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Datagram buffer: large enough for any UDP payload, so no receive can be
+/// truncated.
+const RECV_BUF_LEN: usize = 65536;
+/// Unclassified receive errors in a row before the socket is given up.
+const MAX_UNKNOWN_FAILURES: u32 = 20;
+
+/// Open the DHCP socket bound to `ip`:67. On Windows it takes the port
+/// exclusively (`SO_EXCLUSIVEADDRUSE`) so no other program can share it.
+#[cfg(windows)]
+fn open(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    use std::{net::SocketAddrV4, os::windows::io::AsRawSocket};
+
+    use socket2::{Domain, Protocol, Socket, Type};
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let on = 1u32.to_ne_bytes();
+    // SAFETY: the handle is a live socket owned by `socket` and `on` outlives
+    // the call.
+    let rc = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&on),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    socket.bind(&SocketAddrV4::new(ip, SERVER_PORT).into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+#[cfg(not(windows))]
+fn open(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    let socket = std::net::UdpSocket::bind((ip, SERVER_PORT))?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket)
+}
+
 /// Bind the DHCP server socket to the hotspot address, port 67.
 ///
 /// Bound to the specific gateway address (not 0.0.0.0) so only traffic arriving
@@ -263,7 +373,7 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>> {
 pub async fn bind(ip: Ipv4Addr) -> Result<UdpSocket> {
     let mut retries = 0;
     let socket = loop {
-        match UdpSocket::bind((ip, SERVER_PORT)).await {
+        match open(ip) {
             Ok(socket) => break socket,
             // A freshly added address is briefly unusable while Windows
             // checks it for duplicates.
@@ -287,28 +397,93 @@ pub async fn bind(ip: Ipv4Addr) -> Result<UdpSocket> {
     Ok(socket)
 }
 
-/// Serve DHCP until the socket fails persistently.
-pub async fn run(socket: UdpSocket, mut engine: Engine, lease_path: PathBuf) -> Result<()> {
-    let mut buf = vec![0u8; 2048];
-    let mut failures = 0u32;
+/// What a socket error means for the server loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoFailure {
+    /// Concerns one datagram (a reset caused by an earlier ICMP error, an
+    /// oversized packet, ...): skip it and carry on.
+    Datagram,
+    /// The socket or its address is gone: the session has to be rebuilt.
+    SocketDead,
+    /// Not recognised: tolerated for a while, then treated as fatal.
+    Unknown,
+}
+
+/// Winsock error codes, as `raw_os_error` reports them on Windows.
+fn classify_winsock(code: i32) -> Option<IoFailure> {
+    match code {
+        // WSAEINTR, WSAEWOULDBLOCK, WSAEMSGSIZE, WSAENETUNREACH, WSAENETRESET,
+        // WSAECONNABORTED, WSAECONNRESET, WSAETIMEDOUT, WSAEHOSTUNREACH
+        10004 | 10035 | 10040 | 10051 | 10052 | 10053 | 10054 | 10060 | 10065 => {
+            Some(IoFailure::Datagram)
+        }
+        // WSAEBADF, WSAEINVAL (not bound), WSAENOTSOCK, WSAEADDRNOTAVAIL,
+        // WSAENETDOWN, WSAENOTCONN, WSAESHUTDOWN, WSA_OPERATION_ABORTED
+        10009 | 10022 | 10038 | 10049 | 10050 | 10057 | 10058 | 995 => Some(IoFailure::SocketDead),
+        _ => None,
+    }
+}
+
+fn classify_io_error(e: &std::io::Error) -> IoFailure {
+    if cfg!(windows) {
+        if let Some(failure) = e.raw_os_error().and_then(classify_winsock) {
+            return failure;
+        }
+    }
+    match e.kind() {
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::TimedOut => IoFailure::Datagram,
+        ErrorKind::AddrNotAvailable | ErrorKind::NotConnected | ErrorKind::BrokenPipe => {
+            IoFailure::SocketDead
+        }
+        _ => IoFailure::Unknown,
+    }
+}
+
+/// Write the leases if they changed; a failed save is retried with the next one.
+pub fn save_if_changed(engine: &mut Engine, lease_path: &Path, now: u64) {
+    let saved = engine
+        .changed_leases(now)
+        .map(|leases| save_leases(lease_path, leases));
+    if let Some(Err(e)) = saved {
+        warn!("could not save leases: {e:#}");
+        engine.leases_not_saved();
+    }
+}
+
+/// Serve DHCP until the socket is dead (it returns the reason). Errors that
+/// concern a single datagram never end the loop.
+pub async fn run(socket: &UdpSocket, engine: &mut Engine, lease_path: &Path) -> Result<Infallible> {
+    let mut buf = vec![0u8; RECV_BUF_LEN];
+    let mut unknown_failures = 0u32;
     loop {
         let (len, from) = match socket.recv_from(&mut buf).await {
             Ok(received) => {
-                failures = 0;
+                unknown_failures = 0;
                 received
             }
-            // Windows reports an earlier ICMP port-unreachable (a client that
-            // vanished after our broadcast) as a reset on the next receive.
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
-            Err(e) => {
-                failures += 1;
-                if failures >= 20 {
-                    bail!("DHCP socket receive keeps failing: {e}");
+            Err(e) => match classify_io_error(&e) {
+                // Windows reports an earlier ICMP port-unreachable (a client
+                // that vanished after our broadcast) as a reset on the next
+                // receive.
+                IoFailure::Datagram => {
+                    debug!("skipping a failed DHCP receive: {e}");
+                    continue;
                 }
-                warn!("DHCP receive failed: {e}");
-                sleep(Duration::from_millis(100)).await;
-                continue;
-            }
+                IoFailure::SocketDead => bail!("the DHCP socket is no longer usable: {e}"),
+                IoFailure::Unknown => {
+                    unknown_failures += 1;
+                    if unknown_failures >= MAX_UNKNOWN_FAILURES {
+                        bail!("DHCP socket receive keeps failing: {e}");
+                    }
+                    warn!("DHCP receive failed: {e}");
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
         };
         let req = match Message::from_bytes(&buf[..len]) {
             Ok(req) => req,
@@ -323,17 +498,16 @@ pub async fn run(socket: UdpSocket, mut engine: Engine, lease_path: PathBuf) -> 
                 Ok(bytes) => {
                     let dest = (Ipv4Addr::BROADCAST, CLIENT_PORT);
                     if let Err(e) = socket.send_to(&bytes, dest).await {
+                        if classify_io_error(&e) == IoFailure::SocketDead {
+                            bail!("the DHCP socket is no longer usable: {e}");
+                        }
                         warn!("sending DHCP reply failed: {e}");
                     }
                 }
                 Err(e) => warn!("{e:#}"),
             }
         }
-        if let Some(leases) = engine.changed_leases(now) {
-            if let Err(e) = save_leases(&lease_path, leases) {
-                warn!("could not save leases: {e:#}");
-            }
-        }
+        save_if_changed(engine, lease_path, now);
     }
 }
 
@@ -583,8 +757,139 @@ mod tests {
         assert!(e.handle(&discover(1), NOW).is_some());
         assert!(e.handle(&discover(2), NOW).is_none(), "blocked");
         assert!(e.handle(&discover(3), NOW).is_none(), "not on allow list");
-        assert!(e.handle(&selecting(3, ip(15)), NOW).is_none());
         assert!(e.changed_leases(NOW).is_none());
+    }
+
+    #[test]
+    fn blocked_and_unlisted_clients_are_nakked_on_request() {
+        let filter = ClientFilter::new(vec![mac(1), mac(2)], vec![mac(2)]);
+        let mut e = engine_with(filter, 20);
+        for last in [2, 3] {
+            let nak = e.handle(&selecting(last, ip(15)), NOW).unwrap();
+            assert_eq!(kind_of(&nak), MessageType::Nak, "client {last}");
+            assert!(nak.yiaddr().is_unspecified());
+            assert!(nak.siaddr().is_unspecified());
+            assert!(nak.flags().broadcast());
+        }
+        // A renewal (ciaddr set, no server id) is refused the same way.
+        let mut renew = msg(MessageType::Request, 3);
+        renew.set_ciaddr(ip(15));
+        let nak = e.handle(&renew, NOW).unwrap();
+        assert_eq!(kind_of(&nak), MessageType::Nak);
+        assert!(e.changed_leases(NOW).is_none());
+    }
+
+    #[test]
+    fn request_from_blocked_client_for_another_server_is_ignored() {
+        let mut e = engine_with(ClientFilter::new(vec![], vec![mac(2)]), 20);
+        let mut req = selecting(2, ip(15));
+        set(&mut req, DhcpOption::ServerIdentifier(ip(77)));
+        assert!(e.handle(&req, NOW).is_none());
+    }
+
+    #[test]
+    fn blocked_client_loses_its_lease_and_the_address_is_reusable() {
+        let params = Params {
+            server_ip: GATEWAY,
+            mask: MASK,
+            broadcast: ip(255),
+        };
+        let mut pool = Pool::new(ip(10), ip(10), GATEWAY, 12);
+        pool.restore(vec![Lease {
+            key: mac(2).to_string(),
+            mac: mac(2),
+            ip: ip(10),
+            hostname: None,
+            expires: NOW + 1000,
+        }]);
+        let mut e = Engine::new(params, pool, ClientFilter::new(vec![], vec![mac(2)]));
+        assert!(
+            e.handle(&discover(1), NOW).is_none(),
+            "address still leased"
+        );
+        let mut renew = msg(MessageType::Request, 2);
+        renew.set_ciaddr(ip(10));
+        let nak = e.handle(&renew, NOW).unwrap();
+        assert_eq!(kind_of(&nak), MessageType::Nak);
+        let leases = e.changed_leases(NOW).unwrap();
+        assert!(leases.iter().all(|l| l.expires <= NOW), "{leases:?}");
+        let offer = e.handle(&discover(1), NOW + 1).unwrap();
+        assert_eq!(offer.yiaddr(), ip(10));
+    }
+
+    #[test]
+    fn replies_leave_siaddr_unset() {
+        let mut e = engine();
+        let offer = e.handle(&discover(1), NOW).unwrap();
+        assert!(offer.siaddr().is_unspecified());
+        let ack = e.handle(&selecting(1, offer.yiaddr()), NOW).unwrap();
+        assert!(ack.siaddr().is_unspecified());
+        let nak = e.handle(&selecting(2, offer.yiaddr()), NOW).unwrap();
+        assert_eq!(kind_of(&nak), MessageType::Nak);
+        assert!(nak.siaddr().is_unspecified());
+        let mut inform = msg(MessageType::Inform, 1);
+        inform.set_ciaddr(ip(99));
+        assert!(e.handle(&inform, NOW).unwrap().siaddr().is_unspecified());
+    }
+
+    #[test]
+    fn decline_from_another_client_cannot_hijack_a_lease() {
+        let mut e = engine_with(ClientFilter::default(), 11);
+        let victim = bind_client(&mut e, 1, NOW);
+        let mut dec = msg(MessageType::Decline, 2);
+        set(&mut dec, DhcpOption::RequestedIpAddress(victim));
+        assert!(e.handle(&dec, NOW + 1).is_none());
+        // The victim keeps and renews its address; nobody else is quarantined.
+        let mut renew = msg(MessageType::Request, 1);
+        renew.set_ciaddr(victim);
+        let ack = e.handle(&renew, NOW + 2).unwrap();
+        assert_eq!(kind_of(&ack), MessageType::Ack);
+        assert_eq!(bind_client(&mut e, 3, NOW + 3), ip(11));
+    }
+
+    #[test]
+    fn failed_save_is_retried() {
+        let dir = std::env::temp_dir().join(format!("tetherlink-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = engine();
+        bind_client(&mut e, 1, NOW);
+        // A directory in the way makes the rename fail.
+        let path = dir.join("leases.json");
+        std::fs::create_dir_all(&path).unwrap();
+        save_if_changed(&mut e, &path, NOW);
+        assert!(path.is_dir());
+        // The dirty flag survived the failure, so the next attempt saves.
+        std::fs::remove_dir_all(&path).unwrap();
+        save_if_changed(&mut e, &path, NOW);
+        assert!(path.is_file());
+        assert!(e.changed_leases(NOW).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn winsock_errors_are_classified() {
+        for code in [10040, 10054, 10052, 10060, 10051, 10065] {
+            assert_eq!(classify_winsock(code), Some(IoFailure::Datagram), "{code}");
+        }
+        for code in [10038, 10050, 10049, 10058, 10022] {
+            assert_eq!(
+                classify_winsock(code),
+                Some(IoFailure::SocketDead),
+                "{code}"
+            );
+        }
+        assert_eq!(classify_winsock(10013), None);
+    }
+
+    #[test]
+    fn io_error_kinds_are_classified() {
+        use std::io::{Error, ErrorKind};
+        let kind = |k| classify_io_error(&Error::from(k));
+        assert_eq!(kind(ErrorKind::ConnectionReset), IoFailure::Datagram);
+        assert_eq!(kind(ErrorKind::WouldBlock), IoFailure::Datagram);
+        assert_eq!(kind(ErrorKind::AddrNotAvailable), IoFailure::SocketDead);
+        assert_eq!(kind(ErrorKind::NotConnected), IoFailure::SocketDead);
+        assert_eq!(kind(ErrorKind::PermissionDenied), IoFailure::Unknown);
     }
 
     #[test]
@@ -639,6 +944,20 @@ mod tests {
         set(&mut m, DhcpOption::Hostname("x".repeat(200)));
         assert_eq!(hostname(&m).unwrap().len(), MAX_HOSTNAME_LEN);
         assert_eq!(hostname(&discover(1)), None);
+    }
+
+    #[test]
+    fn hostname_drops_unicode_format_characters() {
+        let mut m = discover(1);
+        // Bidi override, zero-width space, LRM, isolate, BOM, soft hyphen.
+        let raw = "ph\u{202E}on\u{200B}e\u{200F}-\u{2066}1\u{2069}\u{FEFF}\u{AD}x";
+        set(&mut m, DhcpOption::Hostname(raw.into()));
+        assert_eq!(hostname(&m).as_deref(), Some("phone-1x"));
+        set(&mut m, DhcpOption::Hostname("\u{202E}\u{200B}".into()));
+        assert_eq!(hostname(&m), None);
+        // Ordinary non-ASCII text is kept.
+        set(&mut m, DhcpOption::Hostname("t\u{e9}l\u{e9}phone".into()));
+        assert_eq!(hostname(&m).as_deref(), Some("t\u{e9}l\u{e9}phone"));
     }
 
     #[test]

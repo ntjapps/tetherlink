@@ -5,7 +5,9 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::{bail, Result};
 use tokio::time::{sleep, Instant};
-use tracing::debug;
+use tracing::{debug, warn};
+
+use crate::config::Subnet;
 
 #[cfg(not(windows))]
 pub use other::{ensure_elevated, ics_service_running, list_adapters, AddressGuard};
@@ -16,6 +18,11 @@ pub use win::{ensure_elevated, ics_service_running, list_adapters, AddressGuard}
 /// ("Microsoft Wi-Fi Direct Virtual Adapter", numbered when there are several).
 const HOTSPOT_ADAPTER_MARKER: &str = "wi-fi direct virtual adapter";
 const ADAPTER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// The last part of the wait in which an adapter that was already up before
+/// the hotspot started is accepted. Before that only a newly up adapter
+/// counts, so a stale adapter from an earlier session is not picked while the
+/// real one is still coming up.
+const ADAPTER_FALLBACK_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -40,6 +47,10 @@ impl AdapterInfo {
     }
 }
 
+fn was_up_before(before: &[AdapterInfo], adapter: &AdapterInfo) -> bool {
+    before.iter().any(|b| b.luid == adapter.luid && b.oper_up)
+}
+
 /// Pick the hotspot adapter from the current adapter list: a Wi-Fi Direct
 /// virtual adapter that is up, preferring one that was not up before the
 /// hotspot started, then the highest interface index.
@@ -49,22 +60,41 @@ pub fn pick_hotspot_adapter<'a>(
 ) -> Option<&'a AdapterInfo> {
     now.iter()
         .filter(|a| a.is_wifi_direct() && a.oper_up)
-        .max_by_key(|a| {
-            let was_up = before.iter().any(|b| b.luid == a.luid && b.oper_up);
-            (!was_up, a.if_index)
-        })
+        .max_by_key(|a| (!was_up_before(before, a), a.if_index))
+}
+
+/// Only a Wi-Fi Direct virtual adapter that was not up before the hotspot
+/// started (highest interface index first).
+pub fn pick_new_hotspot_adapter<'a>(
+    before: &[AdapterInfo],
+    now: &'a [AdapterInfo],
+) -> Option<&'a AdapterInfo> {
+    now.iter()
+        .filter(|a| a.is_wifi_direct() && a.oper_up && !was_up_before(before, a))
+        .max_by_key(|a| a.if_index)
 }
 
 /// Poll until the hotspot's adapter is up. `before` is the adapter list taken
-/// before the hotspot was started.
+/// before the hotspot was started. A newly up adapter is awaited for most of
+/// `timeout`; only then is one that was already up accepted (Windows may reuse
+/// it across restarts).
 pub async fn wait_for_hotspot_adapter(
     before: &[AdapterInfo],
     timeout: Duration,
 ) -> Result<AdapterInfo> {
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let accept_existing_from = start + timeout.saturating_sub(ADAPTER_FALLBACK_WINDOW);
     loop {
         let now = list_adapters()?;
-        if let Some(adapter) = pick_hotspot_adapter(before, &now) {
+        let picked = pick_new_hotspot_adapter(before, &now).or_else(|| {
+            if Instant::now() >= accept_existing_from {
+                pick_hotspot_adapter(before, &now)
+            } else {
+                None
+            }
+        });
+        if let Some(adapter) = picked {
             return Ok(adapter.clone());
         }
         if Instant::now() >= deadline {
@@ -76,6 +106,77 @@ pub async fn wait_for_hotspot_adapter(
         debug!("hotspot adapter not up yet");
         sleep(ADAPTER_POLL_INTERVAL).await;
     }
+}
+
+/// Adapters other than `hotspot` that are up and have an IPv4 subnet sharing
+/// addresses with `subnet`.
+pub fn overlapping_adapters<'a>(
+    adapters: &'a [AdapterInfo],
+    hotspot: &AdapterInfo,
+    subnet: Subnet,
+) -> Vec<&'a AdapterInfo> {
+    adapters
+        .iter()
+        .filter(|a| a.luid != hotspot.luid && a.oper_up)
+        .filter(|a| {
+            a.ipv4
+                .iter()
+                .any(|&(addr, prefix)| subnet.overlaps(addr, prefix))
+        })
+        .collect()
+}
+
+/// Warn about other adapters whose subnet overlaps the hotspot's: routing to
+/// the hotspot clients would then be ambiguous.
+pub fn warn_on_subnet_overlap(hotspot: &AdapterInfo, subnet: Subnet) {
+    let Ok(adapters) = list_adapters() else {
+        return;
+    };
+    for other in overlapping_adapters(&adapters, hotspot, subnet) {
+        let addrs: Vec<String> = other
+            .ipv4
+            .iter()
+            .map(|(addr, prefix)| format!("{addr}/{prefix}"))
+            .collect();
+        warn!(
+            adapter = %other.name,
+            description = %other.description,
+            addresses = %addrs.join(", "),
+            "another network adapter uses addresses inside the hotspot subnet {subnet}; \
+             change network.subnet to avoid routing problems"
+        );
+    }
+}
+
+/// After the system reported that `ip` already exists: it must be on `chosen`
+/// (an earlier run left it there); on another interface it belongs to someone
+/// else and DHCP clients would be configured with an address we do not own.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_address_owner(adapters: &[AdapterInfo], chosen: &AdapterInfo, ip: Ipv4Addr) -> Result<()> {
+    if adapters
+        .iter()
+        .any(|a| a.luid == chosen.luid && a.has_address(ip))
+    {
+        return Ok(());
+    }
+    match adapters.iter().find(|a| a.has_address(ip)) {
+        Some(owner) => bail!(
+            "{ip} is already assigned to another network interface ({}, {}): Internet \
+             Connection Sharing or Mobile Hotspot most likely holds it. Turn them off, or choose \
+             another network.subnet",
+            owner.name,
+            owner.description
+        ),
+        None => bail!(
+            "{ip} could not be assigned to the hotspot adapter: the system says the address \
+             exists, but no adapter lists it"
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn confirm_address_on(adapter: &AdapterInfo, ip: Ipv4Addr) -> Result<()> {
+    check_address_owner(&list_adapters()?, adapter, ip)
 }
 
 /// Give `adapter` the address `ip/prefix`. Returns `None` when it already has
@@ -272,6 +373,8 @@ mod win {
             // SAFETY: `row` is fully initialised.
             let err = unsafe { CreateUnicastIpAddressEntry(&row) };
             if err == ERROR_OBJECT_ALREADY_EXISTS {
+                // Only fine if it is on this adapter and not on another one.
+                super::confirm_address_on(adapter, ip)?;
                 debug!(%ip, "address already present on the hotspot adapter");
                 return Ok(None);
             }
@@ -397,6 +500,64 @@ mod tests {
     fn highest_index_wins_among_equals() {
         let now = vec![adapter(7, WFD, true), adapter(11, WFD, true)];
         assert_eq!(pick_hotspot_adapter(&[], &now).unwrap().if_index, 11);
+    }
+
+    #[test]
+    fn new_adapter_picker_ignores_adapters_that_were_already_up() {
+        let before = vec![adapter(7, WFD, true)];
+        let now = before.clone();
+        assert!(pick_new_hotspot_adapter(&before, &now).is_none());
+        let now = vec![adapter(7, WFD, true), adapter(8, WFD, true)];
+        assert_eq!(pick_new_hotspot_adapter(&before, &now).unwrap().if_index, 8);
+        // Present before but down: coming up counts as new.
+        let before = vec![adapter(7, WFD, false)];
+        let now = vec![adapter(7, WFD, true)];
+        assert_eq!(pick_new_hotspot_adapter(&before, &now).unwrap().if_index, 7);
+        let now = vec![adapter(3, "Intel(R) Wi-Fi 6 AX201", true)];
+        assert!(pick_new_hotspot_adapter(&[], &now).is_none());
+    }
+
+    fn with_ip(mut a: AdapterInfo, ip: [u8; 4], prefix: u8) -> AdapterInfo {
+        a.ipv4.push((Ipv4Addr::from(ip), prefix));
+        a
+    }
+
+    #[test]
+    fn overlap_is_reported_for_other_adapters_only() {
+        let subnet = Subnet::parse("192.168.137.0/24").unwrap();
+        let hotspot = with_ip(adapter(9, WFD, true), [192, 168, 137, 1], 24);
+        let lan = with_ip(adapter(3, "Ethernet", true), [192, 168, 137, 40], 24);
+        let wide = with_ip(adapter(4, "VPN", true), [192, 168, 0, 9], 16);
+        let other = with_ip(adapter(5, "Other", true), [10, 0, 0, 5], 8);
+        let down = with_ip(adapter(6, "Unplugged", false), [192, 168, 137, 7], 24);
+        let all = vec![hotspot.clone(), lan, wide, other, down];
+        let names: Vec<u32> = overlapping_adapters(&all, &hotspot, subnet)
+            .iter()
+            .map(|a| a.if_index)
+            .collect();
+        assert_eq!(names, vec![3, 4]);
+    }
+
+    #[test]
+    fn existing_address_must_be_on_the_chosen_adapter() {
+        let gw = Ipv4Addr::new(192, 168, 137, 1);
+        let chosen = adapter(9, WFD, true);
+        let on_chosen = with_ip(chosen.clone(), [192, 168, 137, 1], 24);
+        let ics = with_ip(adapter(4, "Ethernet 2", true), [192, 168, 137, 1], 24);
+        // Already on the hotspot adapter (left by an earlier run): fine.
+        assert!(check_address_owner(&[ics.clone(), on_chosen.clone()], &chosen, gw).is_ok());
+        assert!(check_address_owner(&[on_chosen], &chosen, gw).is_ok());
+        // On another interface: a clear error naming it.
+        let err = check_address_owner(&[chosen.clone(), ics], &chosen, gw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Ethernet 2"), "{err}");
+        assert!(err.contains("Internet Connection Sharing"), "{err}");
+        // Nowhere to be found.
+        let err = check_address_owner(std::slice::from_ref(&chosen), &chosen, gw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no adapter lists it"), "{err}");
     }
 
     #[test]

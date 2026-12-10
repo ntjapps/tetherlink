@@ -34,8 +34,11 @@ devices is not relayed yet (stage 2).
 
 1. Download a build and unzip it; keep `WinDivert.dll` and `WinDivert64.sys`
    next to `tetherlink.exe`.
-2. Copy `config.example.toml` to `tetherlink.toml` and set the network name
-   and passphrase.
+2. Copy `config.example.toml` to `tetherlink.toml` next to `tetherlink.exe`
+   and set the network name and passphrase (8-63 printable ASCII
+   characters). Without `--config <path>`, tetherlink reads
+   `tetherlink.toml` from the folder that holds the executable, whatever the
+   terminal's current directory is.
 3. From an elevated terminal:
 
 ```
@@ -43,10 +46,21 @@ tetherlink check-config
 tetherlink start
 ```
 
-`start` runs in the foreground and stops cleanly on Ctrl+C. It starts the
-access point, finds the hotspot's network adapter, assigns it the first host
-address of `network.subnet` (for example `192.168.137.1`) and serves DHCP from
-`network.dhcp_range_start` to `dhcp_range_end`. Each new lease is logged.
+`start` runs in the foreground and stops cleanly on Ctrl+C (or when the
+console is closed). It starts the access point, finds the hotspot's network
+adapter, assigns it the first host address of `network.subnet` (for example
+`192.168.137.1`) and serves DHCP from `network.dhcp_range_start` to
+`dhcp_range_end` (at most 4096 addresses). Each new lease is logged.
+
+While it runs, tetherlink adds a Windows Firewall rule named
+`tetherlink DHCP (UDP 67)` that allows inbound UDP port 67 for
+`tetherlink.exe`, and removes it again on exit. If the rule cannot be added a
+warning is logged and the server keeps running.
+
+If Windows stops the access point, or the DHCP socket fails, tetherlink tears
+the whole setup down and rebuilds it (new access point, adapter address,
+firewall rule and DHCP socket) after 2, 4, 8, 16 and 30 seconds, and gives up
+after five failed attempts in a row. Leases are kept across rebuilds.
 
 Leases are saved next to the config file as `tetherlink-leases.json`, so
 devices keep their addresses across restarts. List them with:
@@ -56,8 +70,13 @@ tetherlink clients
 ```
 
 Devices listed in `clients.block`, or not in `clients.allow` when that list is
-not empty, get no address. The Windows firewall may need to allow ICMP echo
-(ping) on the hotspot network for devices to ping the gateway.
+not empty, get no address: their DHCP requests are refused (a NAK, so they drop
+an address they held) and any lease they had is released. This allow/block is
+enforced at the DHCP level only at this stage. A device that knows the
+hotspot password can still join the Wi-Fi network and configure a static
+address by hand, so it is not a substitute for a strong passphrase. The
+Windows firewall may need to allow ICMP echo (ping) on the hotspot network for
+devices to ping the gateway.
 
 If the PC is also connected to Wi-Fi, the hotspot shares that radio and runs
 on the same band and channel; devices that only support 2.4 GHz cannot join a

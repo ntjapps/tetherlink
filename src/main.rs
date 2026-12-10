@@ -7,24 +7,23 @@
 mod clients;
 mod config;
 mod dhcp;
-// Only the pure restart policy is used off Windows (by its tests).
-#[cfg_attr(not(windows), allow(dead_code))]
+mod firewall;
 mod hotspot;
 mod mac;
 mod netif;
 mod start;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "tetherlink", version, about)]
 struct Cli {
-    /// Path to the config file
-    #[arg(short, long, default_value = "tetherlink.toml", global = true)]
-    config: PathBuf,
+    /// Path to the config file [default: tetherlink.toml next to the executable]
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -48,6 +47,25 @@ enum Command {
     CheckConfig,
 }
 
+/// Config file name used when `--config` is not given.
+const DEFAULT_CONFIG: &str = "tetherlink.toml";
+
+/// The config file: `--config`, else `tetherlink.toml` next to the executable
+/// (not the working directory, which is arbitrary for an elevated terminal).
+fn config_path(arg: Option<PathBuf>) -> Result<PathBuf> {
+    match arg {
+        Some(path) => Ok(path),
+        None => {
+            let exe = std::env::current_exe().context("locating the tetherlink executable")?;
+            Ok(default_config_path(&exe))
+        }
+    }
+}
+
+fn default_config_path(exe: &Path) -> PathBuf {
+    exe.with_file_name(DEFAULT_CONFIG)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -56,16 +74,48 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let config = config_path(cli.config)?;
     match cli.command {
         Command::CheckConfig => {
-            let cfg = config::Config::load(&cli.config)?;
+            let cfg = config::Config::load(&config)?;
             println!("{cfg:#?}");
             Ok(())
         }
-        Command::Start => start::run(&cli.config),
-        Command::Clients => clients::run(&cli.config),
+        Command::Start => start::run(&config),
+        Command::Clients => clients::run(&config),
         Command::Stop | Command::Status | Command::Kick { .. } | Command::Probe => {
             bail!("not implemented yet")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_sits_next_to_the_executable() {
+        assert_eq!(
+            default_config_path(Path::new("/opt/tetherlink/tetherlink.exe")),
+            Path::new("/opt/tetherlink/tetherlink.toml")
+        );
+        assert_eq!(
+            default_config_path(Path::new("tetherlink.exe")),
+            Path::new("tetherlink.toml")
+        );
+    }
+
+    #[test]
+    fn explicit_config_wins() {
+        let given = PathBuf::from("elsewhere/my.toml");
+        assert_eq!(config_path(Some(given.clone())).unwrap(), given);
+    }
+
+    #[test]
+    fn config_option_is_optional_and_global() {
+        let cli = Cli::try_parse_from(["tetherlink", "start"]).unwrap();
+        assert!(cli.config.is_none());
+        let cli = Cli::try_parse_from(["tetherlink", "start", "-c", "a.toml"]).unwrap();
+        assert_eq!(cli.config.as_deref(), Some(Path::new("a.toml")));
     }
 }

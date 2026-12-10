@@ -10,7 +10,7 @@ mod server;
 use std::{
     collections::HashSet,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::mac::Mac;
 
 pub use pool::{Lease, Pool};
-pub use server::{bind, run, Engine, Params};
+pub use server::{bind, run, save_if_changed, Engine, Params};
 
 /// File name of the persisted leases, stored next to the config file.
 pub const LEASE_FILE: &str = "tetherlink-leases.json";
@@ -98,7 +98,13 @@ pub fn save_leases(path: &Path, leases: &[Lease]) -> Result<()> {
     let json = serde_json::to_string_pretty(&file)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    fs::write(&tmp, json).with_context(|| format!("writing {}", path.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        // Flush to disk before the rename so a crash cannot leave an empty file.
+        file.sync_all()
+    };
+    write().with_context(|| format!("writing {}", path.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
