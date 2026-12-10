@@ -4,6 +4,8 @@
 //! Stage 1 scaffold: CLI and config only. Hotspot, packet capture, DHCP,
 //! DNS and TCP/UDP relaying are added in later stages (see README).
 
+// Config fields are only printed for now; the networking stages read them.
+#[allow(dead_code)]
 mod config;
 
 use std::path::PathBuf;
