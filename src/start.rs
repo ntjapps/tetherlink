@@ -51,9 +51,8 @@ async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
 
     if netif::ics_service_running() {
         warn!(
-            "the Internet Connection Sharing service is running; it runs its own DHCP server \
-             and can clash with tetherlink (stop it, and turn off Mobile Hotspot, if clients \
-             get wrong addresses or the DHCP port is reported as in use)"
+            "the Internet Connection Sharing service is running; if it serves DHCP on the \
+             hotspot, tetherlink leaves addressing to it"
         );
     }
 
@@ -155,29 +154,50 @@ async fn session(
     // Removes the address again when the session ends.
     let _address = netif::assign_address(&adapter, gateway, subnet.prefix)?;
 
+    let socket = match dhcp::bind(gateway).await {
+        Ok(socket) => Some(socket),
+        Err(e) if e.downcast_ref::<dhcp::PortInUse>().is_some() => {
+            warn!(
+                "{e:#}; Windows is already giving out addresses on this hotspot, so \
+                 tetherlink leaves DHCP to it (the client list and allow/block need \
+                 tetherlink's own DHCP, which comes with packet capture)"
+            );
+            None
+        }
+        Err(e) => return Err(e),
+    };
+
     // Removed again when the session ends. Without it the firewall may drop
     // the clients' DHCP broadcasts, so a failure is worth a warning only: the
     // server still runs where a rule already exists or the firewall is off.
-    let _firewall = match firewall::allow_dhcp() {
-        Ok(rule) => Some(rule),
-        Err(e) => {
-            warn!("could not add the firewall rule for DHCP: {e:#}");
-            None
-        }
+    let _firewall = match &socket {
+        Some(_) => match firewall::allow_dhcp() {
+            Ok(rule) => Some(rule),
+            Err(e) => {
+                warn!("could not add the firewall rule for DHCP: {e:#}");
+                None
+            }
+        },
+        None => None,
     };
 
-    let socket = dhcp::bind(gateway).await?;
-    info!(
-        %gateway,
-        first = %cfg.network.dhcp_range_start,
-        last = %cfg.network.dhcp_range_end,
-        "DHCP server listening, press Ctrl+C to stop"
-    );
+    match &socket {
+        Some(_) => info!(
+            %gateway,
+            first = %cfg.network.dhcp_range_start,
+            last = %cfg.network.dhcp_range_end,
+            "DHCP server listening, press Ctrl+C to stop"
+        ),
+        None => info!(%gateway, "hotspot ready, press Ctrl+C to stop"),
+    }
     *up = true;
 
-    tokio::select! {
-        result = dhcp::run(&socket, engine, lease_path) => result,
-        error = hotspot.down() => Err(error),
+    match &socket {
+        Some(socket) => tokio::select! {
+            result = dhcp::run(socket, engine, lease_path) => result,
+            error = hotspot.down() => Err(error),
+        },
+        None => Err(hotspot.down().await),
     }
 }
 

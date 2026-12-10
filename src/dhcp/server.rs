@@ -370,6 +370,31 @@ fn open(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
 /// on the hotspot interface is seen and no other interface's DHCP chatter
 /// reaches us. Windows delivers limited-broadcast DHCPDISCOVERs received on an
 /// interface to a socket bound to that interface's unicast address.
+/// Another DHCP server already owns the port on the hotspot address. On
+/// Windows this is usually Internet Connection Sharing, which serves Wi-Fi
+/// Direct groups by itself; the caller can then leave addressing to it.
+#[derive(Debug)]
+pub struct PortInUse {
+    pub ip: Ipv4Addr,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for PortInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "UDP port {SERVER_PORT} on {} is already in use by another DHCP server ({})",
+            self.ip, self.source
+        )
+    }
+}
+
+impl std::error::Error for PortInUse {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 pub async fn bind(ip: Ipv4Addr) -> Result<UdpSocket> {
     let mut retries = 0;
     let socket = loop {
@@ -382,11 +407,7 @@ pub async fn bind(ip: Ipv4Addr) -> Result<UdpSocket> {
                 sleep(Duration::from_millis(250)).await;
             }
             Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
-                bail!(
-                    "cannot bind UDP port {SERVER_PORT} on {ip} ({e}): another DHCP server \
-                     (for example Windows Internet Connection Sharing or Mobile Hotspot) \
-                     owns it. Stop that service and try again"
-                );
+                return Err(PortInUse { ip, source: e }.into());
             }
             Err(e) => return Err(e).with_context(|| format!("binding DHCP socket on {ip}")),
         }
