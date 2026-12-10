@@ -1,7 +1,10 @@
 //! The internet relay: packets that hotspot clients send are captured, run
 //! through a user-space TCP/IP stack and re-originated as ordinary sockets of
-//! this PC, so they follow the PC's own routing, DNS and policy. Windows IP
-//! forwarding and Internet Connection Sharing's NAT stay off.
+//! this PC, so they follow the PC's own routing, DNS and policy. Internet
+//! Connection Sharing's NAT stays off, and so does Windows IP forwarding,
+//! except that `capture.mode = "forward"` enables it on the hotspot interface
+//! alone so that the packets Windows would forward reach the capture (see
+//! `forwarding`); the relay takes every one of them.
 //!
 //! Captured packets pass `classify` first: DHCP goes to tetherlink's DHCP
 //! server (replies are built here and injected), everything the relay serves
@@ -52,9 +55,9 @@ use self::{
     stats::{ClientTable, Counters},
 };
 use crate::{
-    config::{DhcpMode, Subnet},
+    config::{CaptureMode, DhcpMode, Subnet},
     dhcp::{self, Engine},
-    divert::{self, Wire, WireIo},
+    divert::{self, Captured, Layer, Outgoing, Wire, WireIo},
     dns::Dns,
     packet, ping,
 };
@@ -85,6 +88,7 @@ pub struct RelayConfig {
     pub gateway: Ipv4Addr,
     pub subnet: Subnet,
     pub dhcp: DhcpMode,
+    pub capture: CaptureMode,
     pub udp_idle: Duration,
     /// Addresses of this PC's own network interfaces other than the hotspot's.
     pub own_addrs: HashSet<Ipv4Addr>,
@@ -98,6 +102,7 @@ struct Shared {
     dns: Arc<Dns>,
     io: Arc<WireIo>,
     gateway: Ipv4Addr,
+    rules: Rules,
     udp_idle: Duration,
     pings: Arc<Semaphore>,
 }
@@ -107,13 +112,12 @@ pub struct Relay {
     // taken from Windows after that and nothing is left half-handled; then the
     // flow tasks and the stack go.
     _capture: Option<divert::Guard>,
-    rx: mpsc::Receiver<Vec<u8>>,
-    inject: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<Captured>,
+    inject: mpsc::Sender<Outgoing>,
     to_stack: mpsc::Sender<Vec<u8>>,
     tasks: JoinSet<()>,
     stack: IpStack,
     shared: Arc<Shared>,
-    rules: Rules,
     health: Health,
 }
 
@@ -143,6 +147,14 @@ impl Relay {
             dns,
             io: wire.io,
             gateway: config.gateway,
+            rules: Rules {
+                subnet: config.subnet,
+                gateway: config.gateway,
+                mtu: MTU,
+                dhcp: config.dhcp,
+                capture: config.capture,
+                own: config.own_addrs,
+            },
             udp_idle: config.udp_idle,
             pings: Arc::new(Semaphore::new(MAX_PINGS)),
         });
@@ -164,13 +176,6 @@ impl Relay {
             to_stack,
             tasks: JoinSet::new(),
             stack: IpStack::new(stack_config, device),
-            rules: Rules {
-                subnet: config.subnet,
-                gateway: config.gateway,
-                mtu: MTU,
-                dhcp: config.dhcp,
-                own: config.own_addrs,
-            },
             shared,
             health: Health {
                 first_client_packet: None,
@@ -224,19 +229,25 @@ impl Relay {
 
     async fn on_packet(
         &mut self,
-        mut packet: Vec<u8>,
+        captured: Captured,
         engine: &mut Engine,
         lease_path: &Path,
     ) -> Result<()> {
+        let Captured { layer, mut packet } = captured;
         let shared = self.shared.clone();
         shared.counters.captured.bump();
+        if layer == Layer::Forward {
+            shared.counters.captured_forward.bump();
+        }
         let now = dhcp::now_secs();
-        let action = self.rules.classify(&packet, |ip| engine.permits(ip, now));
+        let action = shared
+            .rules
+            .classify(layer, &packet, |ip| engine.permits(ip, now));
         let (src, dst) =
             packet::parse_ipv4(&packet).map_or((None, None), |ip| (Some(ip.src), Some(ip.dst)));
 
         if let (Some(src), Some(dst)) = (src, dst) {
-            if action != Action::Dhcp && self.rules.subnet.contains(src) {
+            if action != Action::Dhcp && shared.rules.subnet.contains(src) {
                 if shared.clients.record_up(src, packet.len()) {
                     info!(
                         client = %src,
@@ -257,7 +268,7 @@ impl Relay {
             Action::Dhcp => self.on_dhcp(&packet, engine, lease_path, now).await,
             Action::Drop(reason) => {
                 shared.counters.dropped(reason).bump();
-                debug!(?src, ?dst, ?reason, "dropped a captured packet");
+                debug!(?src, ?dst, ?reason, ?layer, "dropped a captured packet");
                 Ok(())
             }
             Action::Stack(kind) => {
@@ -265,6 +276,7 @@ impl Relay {
                     ?src,
                     ?dst,
                     ?kind,
+                    ?layer,
                     len = packet.len(),
                     "relaying a captured packet"
                 );
@@ -278,7 +290,9 @@ impl Relay {
     }
 
     /// Answer a DHCP message with the DHCP server and inject the reply as
-    /// 192.168.137.1:67 -> 255.255.255.255:68 on the hotspot interface.
+    /// 192.168.137.1:67 -> 255.255.255.255:68 on the hotspot interface. DHCP
+    /// replies come from this PC, so they are always injected on the network
+    /// layer.
     async fn on_dhcp(
         &mut self,
         packet: &[u8],
@@ -304,7 +318,10 @@ impl Relay {
                     );
                     debug!(len = reply_packet.len(), "injecting a DHCP reply");
                     self.inject
-                        .send(reply_packet)
+                        .send(Outgoing {
+                            layer: Layer::Network,
+                            packet: reply_packet,
+                        })
                         .await
                         .map_err(|_| anyhow!("packet injection stopped"))?;
                 }
@@ -482,9 +499,10 @@ impl Relay {
         let s = &self.shared;
         let io = &s.io;
         info!(
-            "{what}: captured {} packets (dropped {}, capture queue overflow {}), injected {} \
-             (errors {}, last error {}), {} flows open",
+            "{what}: captured {} packets ({} on the forward layer; dropped {}, capture queue \
+             overflow {}), injected {} (errors {}, last error {}), {} flows open",
             s.counters.captured.get(),
+            s.counters.captured_forward.get(),
             s.counters.dropped_total(),
             io.capture_overflow.load(Ordering::Relaxed),
             io.injected.load(Ordering::Relaxed),
@@ -529,16 +547,47 @@ mod tests {
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
     const STEP: Duration = Duration::from_secs(5);
 
+    /// The sending end of the capture: packets are tagged with a layer.
+    #[derive(Clone)]
+    struct CaptureTx {
+        tx: mpsc::Sender<Captured>,
+        layer: Layer,
+    }
+
+    impl CaptureTx {
+        /// The same capture, as seen by the handle of another layer.
+        fn on(&self, layer: Layer) -> Self {
+            Self {
+                tx: self.tx.clone(),
+                layer,
+            }
+        }
+
+        async fn send(&self, packet: Vec<u8>) -> Result<(), mpsc::error::SendError<Captured>> {
+            self.tx
+                .send(Captured {
+                    layer: self.layer,
+                    packet,
+                })
+                .await
+        }
+    }
+
     struct Fixture {
         relay: Relay,
         engine: Engine,
         lease_path: std::path::PathBuf,
-        capture: mpsc::Sender<Vec<u8>>,
-        injected: mpsc::Receiver<Vec<u8>>,
+        /// Captures on the network layer; see `CaptureTx::on`.
+        capture: CaptureTx,
+        injected: mpsc::Receiver<Outgoing>,
         io: Arc<WireIo>,
     }
 
     fn fixture(dns: Dns, dhcp: DhcpMode) -> Fixture {
+        fixture_with(dns, dhcp, CaptureMode::Local)
+    }
+
+    fn fixture_with(dns: Dns, dhcp: DhcpMode, mode: CaptureMode) -> Fixture {
         let subnet = Subnet::parse("192.168.137.0/24").unwrap();
         let (capture, rx) = mpsc::channel(64);
         let (tx, injected) = mpsc::channel(64);
@@ -555,6 +604,7 @@ mod tests {
                 gateway: GATEWAY,
                 subnet,
                 dhcp,
+                capture: mode,
                 udp_idle: Duration::from_secs(30),
                 own_addrs: HashSet::new(),
             },
@@ -582,7 +632,10 @@ mod tests {
             relay,
             engine,
             lease_path,
-            capture,
+            capture: CaptureTx {
+                tx: capture,
+                layer: Layer::Network,
+            },
             injected,
             io,
         }
@@ -624,8 +677,12 @@ mod tests {
         Message::from_bytes(payload).unwrap()
     }
 
-    async fn recv(injected: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    async fn recv_out(injected: &mut mpsc::Receiver<Outgoing>) -> Outgoing {
         timeout(STEP, injected.recv()).await.unwrap().unwrap()
+    }
+
+    async fn recv(injected: &mut mpsc::Receiver<Outgoing>) -> Vec<u8> {
+        recv_out(injected).await.packet
     }
 
     /// DHCP discover and request over the capture; returns the leased address.
@@ -759,11 +816,14 @@ mod tests {
             .unwrap();
         let capture = f.capture.clone();
         let injected = &mut f.injected;
-        let reply = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+        let out = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
             capture.send(packet).await.unwrap();
-            recv(injected).await
+            recv_out(injected).await
         })
         .await;
+        // Local mode: everything is injected as an outbound packet of this PC.
+        assert_eq!(out.layer, Layer::Network);
+        let reply = out.packet;
         let sliced = SlicedPacket::from_ip(&reply).unwrap();
         let Some(TransportSlice::Udp(udp)) = sliced.transport else {
             panic!("expected UDP");
@@ -955,6 +1015,153 @@ mod tests {
         .await;
         assert!(silent);
         assert_eq!(f.relay.shared.counters.dhcp.get(), 1);
+        cleanup(&f);
+    }
+    /// A DNS query to `dst`:53 from `client`, which the relay answers from the
+    /// test server.
+    fn dns_query_packet(client: Ipv4Addr, dst: [u8; 4]) -> Vec<u8> {
+        let mut query = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(&[3, b'w', b'w', b'w', 0, 0, 1, 0, 1]);
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(client.octets(), dst, 64)
+            .udp(40001, 53)
+            .write(&mut packet, &query)
+            .unwrap();
+        packet
+    }
+
+    async fn dns_test_server() -> Dns {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                let _ = server.send_to(&reply, from).await;
+            }
+        });
+        Dns::for_test(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], port)
+    }
+
+    #[tokio::test]
+    async fn forward_mode_takes_forwarded_packets_and_injects_their_replies_as_forwarded() {
+        let mut f = fixture_with(
+            dns_test_server().await,
+            DhcpMode::Tetherlink,
+            CaptureMode::Forward,
+        );
+        // DHCP is answered from this PC: injected on the network layer.
+        let client = {
+            let capture = f.capture.clone();
+            let injected = &mut f.injected;
+            let driver = async {
+                capture
+                    .send(dhcp_packet(MessageType::Discover, None))
+                    .await
+                    .unwrap();
+                let offer = recv_out(injected).await;
+                assert_eq!(offer.layer, Layer::Network);
+                dhcp_reply(&offer.packet).yiaddr()
+            };
+            drive_with(&mut f.relay, &mut f.engine, &f.lease_path, driver).await
+        };
+        // Lease the offered address.
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture
+                .send(dhcp_packet(MessageType::Request, Some(client)))
+                .await
+                .unwrap();
+            let ack = recv_out(injected).await;
+            assert_eq!(ack.layer, Layer::Network);
+        })
+        .await;
+
+        // A packet for another host arrives on the forward layer; its answer
+        // comes from that host's address and is injected as a forwarded packet.
+        let forward = capture.on(Layer::Forward);
+        let out = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            forward
+                .send(dns_query_packet(client, [203, 0, 113, 8]))
+                .await
+                .unwrap();
+            recv_out(injected).await
+        })
+        .await;
+        assert_eq!(out.layer, Layer::Forward);
+        let ip = packet::parse_ipv4(&out.packet).unwrap();
+        assert_eq!((ip.src, ip.dst), (Ipv4Addr::new(203, 0, 113, 8), client));
+
+        // A ping to the gateway arrives on the network layer and is answered
+        // from this PC.
+        let mut ping = Vec::new();
+        PacketBuilder::ipv4(client.octets(), GATEWAY.octets(), 64)
+            .icmpv4_echo_request(1, 1)
+            .write(&mut ping, b"x")
+            .unwrap();
+        let out = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(ping).await.unwrap();
+            recv_out(injected).await
+        })
+        .await;
+        assert_eq!(out.layer, Layer::Network);
+        assert_eq!(packet::parse_ipv4(&out.packet).unwrap().src, GATEWAY);
+
+        // DNS addressed to the gateway is answered with the gateway as the
+        // source, so on the network layer too.
+        let out = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture
+                .send(dns_query_packet(client, GATEWAY.octets()))
+                .await
+                .unwrap();
+            recv_out(injected).await
+        })
+        .await;
+        assert_eq!(out.layer, Layer::Network);
+
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.captured_forward.get(), 1);
+        assert_eq!(counters.dns_udp.get(), 2);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn forward_layer_packets_follow_the_lease_and_destination_rules() {
+        let mut f = fixture_with(no_dns(), DhcpMode::Tetherlink, CaptureMode::Forward);
+        let client = lease(&mut f).await;
+        let forward = f.capture.on(Layer::Forward);
+        let unleased = Ipv4Addr::new(192, 168, 137, 99);
+        let mut to_pc = Vec::new();
+        PacketBuilder::ipv4(client.octets(), [192, 168, 137, 77], 64)
+            .tcp(50000, 80, 1, 8192)
+            .syn()
+            .write(&mut to_pc, &[])
+            .unwrap();
+        let mut from_unleased = Vec::new();
+        PacketBuilder::ipv4(unleased.octets(), [198, 51, 100, 7], 64)
+            .tcp(50000, 443, 1, 8192)
+            .syn()
+            .write(&mut from_unleased, &[])
+            .unwrap();
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            forward.send(from_unleased).await.unwrap();
+            forward.send(to_pc).await.unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "nothing may be sent back");
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.dropped(classify::Reason::NotLeased).get(), 1);
+        assert_eq!(
+            counters.dropped(classify::Reason::BlockedDestination).get(),
+            1
+        );
+        assert_eq!(counters.tcp_flows.get(), 0);
         cleanup(&f);
     }
 }

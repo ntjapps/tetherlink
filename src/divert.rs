@@ -1,13 +1,17 @@
 //! Packet capture and injection on the hotspot interface with WinDivert.
 //!
 //! WinDivert's network layer hands tetherlink every IPv4 packet that clients
-//! send on the hotspot interface (the matching packets are taken away from
-//! Windows, which therefore never processes them) and lets it inject packets
-//! back. The driver (`WinDivert64.sys`) and `WinDivert.dll` are loaded at
-//! runtime from the folder of the executable.
+//! send to this PC on the hotspot interface (the matching packets are taken
+//! away from Windows, which therefore never processes them) and lets it inject
+//! packets back. With `capture.mode = "forward"` a second handle on the
+//! forward layer takes the packets Windows would route to other hosts (there
+//! the packets are never reinjected: tetherlink relays them itself). The
+//! driver (`WinDivert64.sys`) and `WinDivert.dll` are loaded at runtime from
+//! the folder of the executable.
 //!
-//! The capture and the injection each run on a dedicated blocking thread,
-//! bridged to the async side by bounded channels (see `Wire`).
+//! Each handle's capture runs on a dedicated blocking thread and one more
+//! thread injects, all bridged to the async side by bounded channels (see
+//! `Wire`).
 
 use std::{
     net::Ipv4Addr,
@@ -19,7 +23,7 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use crate::config::{DhcpMode, Subnet};
+use crate::config::{CaptureMode, DhcpMode, Subnet};
 
 #[cfg(not(windows))]
 pub use other::{open, Guard};
@@ -30,8 +34,53 @@ pub use win::{open, Guard};
 #[cfg_attr(not(windows), allow(dead_code))]
 const CHANNEL_PACKETS: usize = 2048;
 
-/// The WinDivert filter that selects the packets to capture: IPv4 TCP, UDP and
-/// ICMP arriving on the hotspot interface from addresses of the hotspot subnet.
+/// Where a packet was captured, or has to be injected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// Packets addressed to this PC (the gateway address, DHCP, ...) and
+    /// injection of packets that come from this PC.
+    Network,
+    /// Packets Windows would route to another host, and the injection of
+    /// packets that come from another host: the kernel sends them on to the
+    /// client as if they had been routed.
+    Forward,
+}
+
+/// A packet captured from a client.
+#[derive(Debug)]
+pub struct Captured {
+    pub layer: Layer,
+    pub packet: Vec<u8>,
+}
+
+/// A packet to inject toward a client.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub struct Outgoing {
+    pub layer: Layer,
+    pub packet: Vec<u8>,
+}
+
+/// The WinDivert filters of a session: one per capture handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filters {
+    /// Network layer: traffic addressed to this PC.
+    pub network: String,
+    /// Forward layer (`capture.mode = "forward"` only).
+    pub forward: Option<String>,
+}
+
+impl Filters {
+    pub fn new(mode: CaptureMode, if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> Self {
+        Self {
+            network: capture_filter(if_index, subnet, dhcp),
+            forward: (mode == CaptureMode::Forward).then(|| forward_filter(subnet)),
+        }
+    }
+}
+
+/// The network-layer filter: IPv4 TCP, UDP and ICMP arriving on the hotspot
+/// interface from addresses of the hotspot subnet.
 ///
 /// In `Tetherlink` DHCP mode a DHCP request from a client that has no address
 /// yet (source 0.0.0.0, UDP port 67) is captured as well. In `Windows` mode UDP
@@ -58,6 +107,20 @@ pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
     filter
 }
 
+/// The forward-layer filter: every IPv4 packet from an address of the hotspot
+/// subnet. There is no interface test: at this layer `ifIdx` is the interface
+/// the packet leaves on, not the one it came in on, so the source address is
+/// all that identifies a client's packets. All protocols are taken (not only
+/// TCP, UDP and ICMP), so that nothing from a client is left for Windows to
+/// forward as it is.
+pub fn forward_filter(subnet: Subnet) -> String {
+    format!(
+        "ip and ip.SrcAddr >= {} and ip.SrcAddr <= {}",
+        subnet.network(),
+        subnet.broadcast()
+    )
+}
+
 /// Counters and the final status shared with the WinDivert threads.
 #[derive(Debug, Default)]
 pub struct WireIo {
@@ -72,11 +135,11 @@ pub struct WireIo {
 }
 
 /// The async side of the packet capture: complete IPv4 packets arrive on `rx`,
-/// packets to inject (outbound on the hotspot interface) go to `tx`.
+/// packets to inject toward the hotspot's clients go to `tx`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Wire {
-    pub rx: mpsc::Receiver<Vec<u8>>,
-    pub tx: mpsc::Sender<Vec<u8>>,
+    pub rx: mpsc::Receiver<Captured>,
+    pub tx: mpsc::Sender<Outgoing>,
     pub io: Arc<WireIo>,
 }
 
@@ -130,6 +193,8 @@ mod win {
     const DLL_NAME: &str = "WinDivert.dll";
     /// `WINDIVERT_LAYER_NETWORK`.
     const LAYER_NETWORK: i32 = 0;
+    /// `WINDIVERT_LAYER_NETWORK_FORWARD`.
+    const LAYER_NETWORK_FORWARD: i32 = 1;
     /// `WINDIVERT_SHUTDOWN_BOTH`.
     const SHUTDOWN_BOTH: i32 = 3;
     /// `WINDIVERT_MTU_MAX`: the largest packet the driver can deliver.
@@ -172,13 +237,22 @@ mod win {
             }
         }
 
-        /// An address for injecting a packet into the outbound path. The
-        /// checksum flags stay clear, so the driver recomputes the IP, TCP and
-        /// UDP checksums of what it sends. The interface fields are ignored
-        /// for outbound packets: the route to the client picks the interface.
-        fn outbound() -> Self {
+        /// An address for injecting a packet toward the clients. The checksum
+        /// flags stay clear, so the driver recomputes the IP, TCP and UDP
+        /// checksums of what it sends.
+        ///
+        /// On the network layer the packet is injected into the outbound path
+        /// and the interface fields are ignored: the route to the client picks
+        /// the interface. On the forward layer the packet is injected as a
+        /// forwarded one, which leaves on the interface in `IfIdx` (the
+        /// hotspot's).
+        fn outbound(layer: Layer, hotspot_if: u32) -> Self {
             let mut address = Self::zeroed();
             address.flags = ADDR_OUTBOUND;
+            if layer == Layer::Forward {
+                address.flags |= LAYER_NETWORK_FORWARD as u32;
+                address.data[..4].copy_from_slice(&hotspot_if.to_ne_bytes());
+            }
             address
         }
     }
@@ -260,18 +334,39 @@ mod win {
         }
     }
 
-    /// An open WinDivert handle; closed when the last reference goes away.
+    /// An open WinDivert handle, closed when dropped.
     struct Handle {
         raw: *mut c_void,
         api: &'static Api,
-        /// Set before the handle is shut down on purpose.
-        closing: AtomicBool,
     }
 
     // SAFETY: WinDivert handles may be used from several threads at once
     // (receiving on one while sending on another is the documented use).
     unsafe impl Send for Handle {}
     unsafe impl Sync for Handle {}
+
+    impl Handle {
+        fn open(api: &'static Api, filter: &str, layer: i32, name: &str) -> Result<Self> {
+            let c_filter: Vec<u8> = filter.bytes().chain([0]).collect();
+            // SAFETY: `c_filter` is a NUL-terminated string that outlives the call.
+            let raw = unsafe { (api.open)(c_filter.as_ptr(), layer, 0, 0) };
+            if raw as isize == -1 || raw.is_null() {
+                let error = io::Error::last_os_error();
+                let code = error.raw_os_error().unwrap_or(0) as u32;
+                bail!(
+                    "WinDivertOpen ({name} layer) failed with Win32 error {code}: {} ({error})",
+                    open_error_hint(code)
+                );
+            }
+            debug!(%filter, "{name} layer capture filter");
+            Ok(Self { raw, api })
+        }
+
+        fn shutdown(&self) {
+            // SAFETY: the handle is open for as long as `self` exists.
+            unsafe { (self.api.shutdown)(self.raw, SHUTDOWN_BOTH) };
+        }
+    }
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -280,63 +375,99 @@ mod win {
         }
     }
 
-    /// Stops the capture when dropped: the receiving thread is woken and
+    /// The capture handles of a session, shared by the WinDivert threads.
+    struct Handles {
+        network: Handle,
+        forward: Option<Handle>,
+        /// Set before the handles are shut down on purpose.
+        closing: AtomicBool,
+    }
+
+    impl Handles {
+        fn handle(&self, layer: Layer) -> &Handle {
+            match layer {
+                Layer::Network => &self.network,
+                Layer::Forward => self.forward.as_ref().unwrap_or(&self.network),
+            }
+        }
+
+        /// Wake every thread blocked on a handle.
+        fn shutdown(&self) {
+            self.network.shutdown();
+            if let Some(forward) = &self.forward {
+                forward.shutdown();
+            }
+        }
+    }
+
+    /// Stops the capture when dropped: the receiving threads are woken and
     /// joined, so nothing is taken from Windows afterwards. The sending thread
     /// ends once the relay has dropped its end of the channel.
     pub struct Guard {
-        handle: Arc<Handle>,
-        recv_thread: Option<JoinHandle<()>>,
+        handles: Arc<Handles>,
+        recv_threads: Vec<JoinHandle<()>>,
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            self.handle.closing.store(true, Ordering::SeqCst);
-            // SAFETY: the handle is open for as long as this guard holds it.
-            unsafe { (self.handle.api.shutdown)(self.handle.raw, SHUTDOWN_BOTH) };
-            if let Some(thread) = self.recv_thread.take() {
+            self.handles.closing.store(true, Ordering::SeqCst);
+            self.handles.shutdown();
+            for thread in self.recv_threads.drain(..) {
                 let _ = thread.join();
             }
             debug!("packet capture stopped");
         }
     }
 
-    /// Start capturing the packets that match `filter`.
-    pub fn open(filter: &str) -> Result<(Wire, Guard)> {
+    /// Start capturing the packets that match `filters`. `hotspot_if` is the
+    /// interface index of the hotspot adapter, where forwarded replies go.
+    pub fn open(filters: &Filters, hotspot_if: u32) -> Result<(Wire, Guard)> {
         let api = api()?;
-        let c_filter: Vec<u8> = filter.bytes().chain([0]).collect();
-        // SAFETY: `c_filter` is a NUL-terminated string that outlives the call.
-        let raw = unsafe { (api.open)(c_filter.as_ptr(), LAYER_NETWORK, 0, 0) };
-        if raw as isize == -1 || raw.is_null() {
-            let error = io::Error::last_os_error();
-            let code = error.raw_os_error().unwrap_or(0) as u32;
-            bail!(
-                "WinDivertOpen failed with Win32 error {code}: {} ({error})",
-                open_error_hint(code)
-            );
-        }
-        info!("packet capture started");
-        debug!(%filter, "capture filter");
-        let handle = Arc::new(Handle {
-            raw,
-            api,
+        let network = Handle::open(api, &filters.network, LAYER_NETWORK, "network")?;
+        let forward = filters
+            .forward
+            .as_deref()
+            .map(|filter| Handle::open(api, filter, LAYER_NETWORK_FORWARD, "forward"))
+            .transpose()?;
+        info!(
+            "packet capture started{}",
+            if forward.is_some() {
+                " (network and forward layers)"
+            } else {
+                ""
+            }
+        );
+        let handles = Arc::new(Handles {
+            network,
+            forward,
             closing: AtomicBool::new(false),
         });
         let io = Arc::new(WireIo::default());
         let (capture_tx, capture_rx) = mpsc::channel(CHANNEL_PACKETS);
         let (inject_tx, inject_rx) = mpsc::channel(CHANNEL_PACKETS);
 
-        let recv_thread = {
-            let (handle, io) = (handle.clone(), io.clone());
-            std::thread::Builder::new()
-                .name("divert-recv".into())
-                .spawn(move || recv_loop(&handle, &capture_tx, &io))
-                .context("starting the capture thread")?
+        // From here on the guard owns the shutdown: if starting a thread
+        // fails, dropping it stops the ones already running.
+        let mut guard = Guard {
+            handles: handles.clone(),
+            recv_threads: Vec::new(),
         };
+        let layers = std::iter::once(Layer::Network)
+            .chain(handles.forward.is_some().then_some(Layer::Forward));
+        for layer in layers {
+            let (handles, io, tx) = (handles.clone(), io.clone(), capture_tx.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("divert-recv-{layer:?}").to_lowercase())
+                .spawn(move || recv_loop(&handles, layer, &tx, &io))
+                .context("starting the capture thread")?;
+            guard.recv_threads.push(thread);
+        }
+        drop(capture_tx);
         {
-            let (handle, io) = (handle.clone(), io.clone());
+            let (handles, io) = (handles.clone(), io.clone());
             std::thread::Builder::new()
                 .name("divert-send".into())
-                .spawn(move || send_loop(&handle, inject_rx, &io))
+                .spawn(move || send_loop(&handles, hotspot_if, inject_rx, &io))
                 .context("starting the injection thread")?;
         }
         Ok((
@@ -345,14 +476,12 @@ mod win {
                 tx: inject_tx,
                 io,
             },
-            Guard {
-                handle,
-                recv_thread: Some(recv_thread),
-            },
+            guard,
         ))
     }
 
-    fn recv_loop(handle: &Handle, tx: &mpsc::Sender<Vec<u8>>, io: &WireIo) {
+    fn recv_loop(handles: &Handles, layer: Layer, tx: &mpsc::Sender<Captured>, io: &WireIo) {
+        let handle = handles.handle(layer);
         let mut buffer = vec![0u8; MTU_MAX];
         let mut address = Address::zeroed();
         loop {
@@ -369,7 +498,7 @@ mod win {
             };
             if ok == 0 {
                 let error = io::Error::last_os_error();
-                if handle.closing.load(Ordering::SeqCst) {
+                if handles.closing.load(Ordering::SeqCst) {
                     return;
                 }
                 match error.raw_os_error() {
@@ -380,9 +509,16 @@ mod win {
                     }
                     _ => set_stop_reason(io, format!("WinDivertRecv failed: {error}")),
                 }
+                // The capture is only useful whole: stop the other handle too,
+                // so the relay sees the channel close and reports the reason.
+                handles.shutdown();
                 return;
             }
-            match tx.try_send(buffer[..received as usize].to_vec()) {
+            let captured = Captured {
+                layer,
+                packet: buffer[..received as usize].to_vec(),
+            };
+            match tx.try_send(captured) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     io.capture_overflow.fetch_add(1, Ordering::Relaxed);
@@ -398,12 +534,23 @@ mod win {
         }
     }
 
-    fn send_loop(handle: &Handle, mut rx: mpsc::Receiver<Vec<u8>>, io: &WireIo) {
-        let address = Address::outbound();
-        while let Some(packet) = rx.blocking_recv() {
-            if handle.closing.load(Ordering::SeqCst) {
+    fn send_loop(
+        handles: &Handles,
+        hotspot_if: u32,
+        mut rx: mpsc::Receiver<Outgoing>,
+        io: &WireIo,
+    ) {
+        let network = Address::outbound(Layer::Network, hotspot_if);
+        let forward = Address::outbound(Layer::Forward, hotspot_if);
+        while let Some(Outgoing { layer, packet }) = rx.blocking_recv() {
+            if handles.closing.load(Ordering::SeqCst) {
                 return;
             }
+            let handle = handles.handle(layer);
+            let address = match layer {
+                Layer::Forward if handles.forward.is_some() => &forward,
+                _ => &network,
+            };
             let mut sent = 0u32;
             // SAFETY: the packet and address are valid for the call.
             let ok = unsafe {
@@ -412,7 +559,7 @@ mod win {
                     packet.as_ptr().cast(),
                     packet.len() as u32,
                     &mut sent,
-                    &address,
+                    address,
                 )
             };
             if ok != 0 {
@@ -425,7 +572,7 @@ mod win {
                 .store(error.raw_os_error().unwrap_or(0) as u32, Ordering::Relaxed);
             if count <= LOGGED_INJECT_ERRORS {
                 warn!(
-                    "WinDivertSend failed ({count} so far): {error} (packet of {} bytes)",
+                    "WinDivertSend failed ({count} so far, {layer:?} layer): {error} (packet of {} bytes)",
                     packet.len()
                 );
             }
@@ -438,12 +585,23 @@ mod win {
 
         #[test]
         fn address_layout_matches_windivert_2_2() {
-            let address = Address::outbound();
+            let address = Address::outbound(Layer::Network, 7);
             assert_eq!(size_of::<Address>(), 80);
             // Outbound is the 10th bit of the flag word after Layer:8, Event:8,
             // Sniffed:1: bit 17.
             assert_eq!(address.flags, 0x2_0000);
             assert_eq!(Address::zeroed().flags, 0);
+        }
+
+        #[test]
+        fn forward_injection_names_the_hotspot_interface() {
+            let address = Address::outbound(Layer::Forward, 0x0102_0304);
+            // Layer 1 (network forward), outbound.
+            assert_eq!(address.flags, 0x2_0001);
+            assert_eq!(address.data[..4], 0x0102_0304u32.to_ne_bytes());
+            assert_eq!(address.data[4..8], [0; 4], "SubIfIdx is 0");
+            // The network layer ignores the interface.
+            assert_eq!(Address::outbound(Layer::Network, 9).data[..4], [0; 4]);
         }
     }
 }
@@ -452,12 +610,12 @@ mod win {
 mod other {
     use anyhow::{bail, Result};
 
-    use super::Wire;
+    use super::{Filters, Wire};
 
     /// Uninhabited: capture only exists on Windows.
     pub enum Guard {}
 
-    pub fn open(_filter: &str) -> Result<(Wire, Guard)> {
+    pub fn open(_filters: &Filters, _hotspot_if: u32) -> Result<(Wire, Guard)> {
         bail!("tetherlink runs on Windows only")
     }
 }
@@ -501,6 +659,45 @@ mod tests {
     }
 
     #[test]
+    fn local_mode_has_only_the_network_layer_filter() {
+        let filters = Filters::new(CaptureMode::Local, 5, subnet(), DhcpMode::Tetherlink);
+        assert_eq!(
+            filters.network,
+            capture_filter(5, subnet(), DhcpMode::Tetherlink)
+        );
+        assert_eq!(filters.forward, None);
+    }
+
+    #[test]
+    fn forward_mode_adds_a_source_subnet_filter_without_interface_or_protocol_tests() {
+        let filters = Filters::new(CaptureMode::Forward, 5, subnet(), DhcpMode::Tetherlink);
+        // The network layer filter is the same as in local mode.
+        assert_eq!(
+            filters.network,
+            capture_filter(5, subnet(), DhcpMode::Tetherlink)
+        );
+        let forward = filters.forward.unwrap();
+        assert_eq!(
+            forward,
+            "ip and ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255"
+        );
+        // ifIdx is the destination interface at this layer, so it is not used;
+        // and every protocol is taken, not only TCP, UDP and ICMP.
+        assert!(!forward.contains("ifIdx"));
+        assert!(!forward.contains("tcp"));
+        assert!(!forward.contains("inbound"));
+    }
+
+    #[test]
+    fn forward_filter_follows_the_configured_subnet() {
+        let subnet = Subnet::parse("10.20.0.0/16").unwrap();
+        assert_eq!(
+            forward_filter(subnet),
+            "ip and ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255"
+        );
+    }
+
+    #[test]
     fn open_errors_get_a_useful_hint() {
         assert!(open_error_hint(5).contains("elevated"));
         assert!(open_error_hint(2).contains("WinDivert64.sys"));
@@ -512,6 +709,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_reports_unsupported() {
-        assert!(open("true").is_err());
+        let filters = Filters::new(CaptureMode::Local, 1, subnet(), DhcpMode::Tetherlink);
+        assert!(open(&filters, 1).is_err());
     }
 }

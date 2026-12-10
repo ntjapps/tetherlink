@@ -4,7 +4,8 @@
 use std::{collections::HashSet, net::Ipv4Addr};
 
 use crate::{
-    config::{DhcpMode, Subnet},
+    config::{CaptureMode, DhcpMode, Subnet},
+    divert::Layer,
     packet::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP},
 };
 
@@ -51,14 +52,41 @@ pub struct Rules {
     pub gateway: Ipv4Addr,
     pub mtu: usize,
     pub dhcp: DhcpMode,
+    pub capture: CaptureMode,
     /// Addresses of this PC's own other interfaces.
     pub own: HashSet<Ipv4Addr>,
 }
 
 impl Rules {
-    /// Classify one captured IPv4 packet. `permitted` says whether a source
-    /// address may use the relay (an active lease in `tetherlink` DHCP mode).
-    pub fn classify(&self, packet: &[u8], permitted: impl Fn(Ipv4Addr) -> bool) -> Action {
+    /// Whether `ip` is an address of this PC (the gateway or another
+    /// interface's), as opposed to a host somewhere else.
+    pub fn is_local(&self, ip: Ipv4Addr) -> bool {
+        ip == self.gateway || self.own.contains(&ip)
+    }
+
+    /// The layer to inject a packet for a client on, by its source address.
+    /// In forward mode a packet that does not come from this PC is injected as
+    /// a forwarded one; everything else (and everything in local mode) as an
+    /// outbound packet of this PC.
+    pub fn reply_layer(&self, src: Ipv4Addr) -> Layer {
+        if self.capture == CaptureMode::Forward && !self.is_local(src) {
+            Layer::Forward
+        } else {
+            Layer::Network
+        }
+    }
+
+    /// Classify one IPv4 packet captured on `layer`. `permitted` says whether
+    /// a source address may use the relay (an active lease in `tetherlink`
+    /// DHCP mode). The rules are the same on both layers, except that DHCP
+    /// is only ever addressed to this PC, so a packet that Windows would have
+    /// forwarded is never a DHCP message.
+    pub fn classify(
+        &self,
+        layer: Layer,
+        packet: &[u8],
+        permitted: impl Fn(Ipv4Addr) -> bool,
+    ) -> Action {
         let Some(ip) = packet::parse_ipv4(packet) else {
             return Action::Drop(Reason::Malformed);
         };
@@ -69,6 +97,7 @@ impl Rules {
             return Action::Drop(Reason::Oversize);
         }
         if ip.protocol == PROTO_UDP
+            && layer == Layer::Network
             && self.dhcp == DhcpMode::Tetherlink
             && packet::dst_port(ip.payload) == Some(DHCP_SERVER_PORT)
         {
@@ -145,6 +174,7 @@ mod tests {
             gateway: GW,
             mtu: 1500,
             dhcp,
+            capture: CaptureMode::Local,
             own: HashSet::from([Ipv4Addr::new(192, 168, 1, 50)]),
         }
     }
@@ -185,20 +215,24 @@ mod tests {
     fn ordinary_flows_go_to_the_stack() {
         let r = rules(DhcpMode::Tetherlink);
         assert_eq!(
-            r.classify(&tcp(CLIENT, [93, 184, 216, 34], 443), all),
+            r.classify(Layer::Network, &tcp(CLIENT, [93, 184, 216, 34], 443), all),
             Action::Stack(Kind::Tcp)
         );
         assert_eq!(
-            r.classify(&udp(CLIENT, [93, 184, 216, 34], 443, b"quic"), all),
+            r.classify(
+                Layer::Network,
+                &udp(CLIENT, [93, 184, 216, 34], 443, b"quic"),
+                all
+            ),
             Action::Stack(Kind::Udp)
         );
         assert_eq!(
-            r.classify(&icmp(CLIENT, [198, 51, 100, 7]), all),
+            r.classify(Layer::Network, &icmp(CLIENT, [198, 51, 100, 7]), all),
             Action::Stack(Kind::Icmp)
         );
         // LAN hosts of the PC's network are reachable.
         assert_eq!(
-            r.classify(&tcp(CLIENT, [192, 168, 1, 10], 80), all),
+            r.classify(Layer::Network, &tcp(CLIENT, [192, 168, 1, 10], 80), all),
             Action::Stack(Kind::Tcp)
         );
     }
@@ -213,11 +247,11 @@ mod tests {
             [192, 168, 1, 50],
         ] {
             assert_eq!(
-                r.classify(&udp(CLIENT, dst, 53, b"q"), all),
+                r.classify(Layer::Network, &udp(CLIENT, dst, 53, b"q"), all),
                 Action::Stack(Kind::Dns)
             );
             assert_eq!(
-                r.classify(&tcp(CLIENT, dst, 53), all),
+                r.classify(Layer::Network, &tcp(CLIENT, dst, 53), all),
                 Action::Stack(Kind::Dns)
             );
         }
@@ -227,28 +261,28 @@ mod tests {
     fn dhcp_is_captured_only_in_tetherlink_mode() {
         let discover = udp([0, 0, 0, 0], [255, 255, 255, 255], 67, &[1; 240]);
         assert_eq!(
-            rules(DhcpMode::Tetherlink).classify(&discover, |_| false),
+            rules(DhcpMode::Tetherlink).classify(Layer::Network, &discover, |_| false),
             Action::Dhcp
         );
         let renew = udp(CLIENT, [192, 168, 137, 1], 67, &[1; 240]);
         assert_eq!(
-            rules(DhcpMode::Tetherlink).classify(&renew, |_| false),
+            rules(DhcpMode::Tetherlink).classify(Layer::Network, &renew, |_| false),
             Action::Dhcp
         );
         // In Windows mode such a packet is an ordinary (denied) flow to the gateway.
         assert_eq!(
-            rules(DhcpMode::Windows).classify(&renew, all),
+            rules(DhcpMode::Windows).classify(Layer::Network, &renew, all),
             Action::Drop(Reason::BlockedDestination)
         );
         // Spoofed sources are not DHCP clients.
         let spoof = udp([10, 9, 8, 7], [255, 255, 255, 255], 67, &[1; 240]);
         assert_eq!(
-            rules(DhcpMode::Tetherlink).classify(&spoof, all),
+            rules(DhcpMode::Tetherlink).classify(Layer::Network, &spoof, all),
             Action::Drop(Reason::BadSource)
         );
         let as_gateway = udp([192, 168, 137, 1], [255, 255, 255, 255], 67, &[1; 240]);
         assert_eq!(
-            rules(DhcpMode::Tetherlink).classify(&as_gateway, all),
+            rules(DhcpMode::Tetherlink).classify(Layer::Network, &as_gateway, all),
             Action::Drop(Reason::BadSource)
         );
     }
@@ -258,14 +292,20 @@ mod tests {
         let packet = tcp(CLIENT, [198, 51, 100, 7], 443);
         let leased = |ip: Ipv4Addr| ip == Ipv4Addr::from(CLIENT);
         let r = rules(DhcpMode::Tetherlink);
-        assert_eq!(r.classify(&packet, leased), Action::Stack(Kind::Tcp));
         assert_eq!(
-            r.classify(&packet, |_| false),
+            r.classify(Layer::Network, &packet, leased),
+            Action::Stack(Kind::Tcp)
+        );
+        assert_eq!(
+            r.classify(Layer::Network, &packet, |_| false),
             Action::Drop(Reason::NotLeased)
         );
         // Windows mode relays everything from the subnet and never asks.
         let w = rules(DhcpMode::Windows);
-        assert_eq!(w.classify(&packet, |_| false), Action::Stack(Kind::Tcp));
+        assert_eq!(
+            w.classify(Layer::Network, &packet, |_| false),
+            Action::Stack(Kind::Tcp)
+        );
     }
 
     #[test]
@@ -273,11 +313,19 @@ mod tests {
         for mode in [DhcpMode::Tetherlink, DhcpMode::Windows] {
             let r = rules(mode);
             assert_eq!(
-                r.classify(&tcp([10, 0, 0, 5], [198, 51, 100, 7], 443), all),
+                r.classify(
+                    Layer::Network,
+                    &tcp([10, 0, 0, 5], [198, 51, 100, 7], 443),
+                    all
+                ),
                 Action::Drop(Reason::BadSource)
             );
             assert_eq!(
-                r.classify(&tcp([192, 168, 137, 1], [198, 51, 100, 7], 443), all),
+                r.classify(
+                    Layer::Network,
+                    &tcp([192, 168, 137, 1], [198, 51, 100, 7], 443),
+                    all
+                ),
                 Action::Drop(Reason::BadSource)
             );
         }
@@ -299,12 +347,12 @@ mod tests {
             [250, 0, 0, 1],
         ] {
             assert_eq!(
-                r.classify(&tcp(CLIENT, dst, 8080), all),
+                r.classify(Layer::Network, &tcp(CLIENT, dst, 8080), all),
                 Action::Drop(Reason::BlockedDestination),
                 "{dst:?}"
             );
             assert_eq!(
-                r.classify(&udp(CLIENT, dst, 8080, b"x"), all),
+                r.classify(Layer::Network, &udp(CLIENT, dst, 8080, b"x"), all),
                 Action::Drop(Reason::BlockedDestination),
                 "{dst:?}"
             );
@@ -315,11 +363,11 @@ mod tests {
     fn icmp_to_the_gateway_and_this_pcs_lan_address_is_allowed() {
         let r = rules(DhcpMode::Tetherlink);
         assert_eq!(
-            r.classify(&icmp(CLIENT, [192, 168, 137, 1]), all),
+            r.classify(Layer::Network, &icmp(CLIENT, [192, 168, 137, 1]), all),
             Action::Stack(Kind::Icmp)
         );
         assert_eq!(
-            r.classify(&icmp(CLIENT, [192, 168, 1, 50]), all),
+            r.classify(Layer::Network, &icmp(CLIENT, [192, 168, 1, 50]), all),
             Action::Stack(Kind::Icmp)
         );
         for dst in [
@@ -329,7 +377,7 @@ mod tests {
             [255, 255, 255, 255],
         ] {
             assert_eq!(
-                r.classify(&icmp(CLIENT, dst), all),
+                r.classify(Layer::Network, &icmp(CLIENT, dst), all),
                 Action::Drop(Reason::BlockedDestination),
                 "{dst:?}"
             );
@@ -340,22 +388,134 @@ mod tests {
     fn malformed_fragmented_oversized_and_other_protocols_are_dropped() {
         let r = rules(DhcpMode::Windows);
         assert_eq!(
-            r.classify(&[0x45, 0, 0], all),
+            r.classify(Layer::Network, &[0x45, 0, 0], all),
             Action::Drop(Reason::Malformed)
         );
 
         let mut fragment = tcp(CLIENT, [198, 51, 100, 7], 443);
         fragment[6] = 0x20;
-        assert_eq!(r.classify(&fragment, all), Action::Drop(Reason::Fragment));
+        assert_eq!(
+            r.classify(Layer::Network, &fragment, all),
+            Action::Drop(Reason::Fragment)
+        );
 
         let big = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1500]);
-        assert_eq!(r.classify(&big, all), Action::Drop(Reason::Oversize));
+        assert_eq!(
+            r.classify(Layer::Network, &big, all),
+            Action::Drop(Reason::Oversize)
+        );
         let fits = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1472]);
         assert_eq!(fits.len(), 1500);
-        assert_eq!(r.classify(&fits, all), Action::Stack(Kind::Udp));
+        assert_eq!(
+            r.classify(Layer::Network, &fits, all),
+            Action::Stack(Kind::Udp)
+        );
 
         let mut gre = udp(CLIENT, [198, 51, 100, 7], 443, b"x");
         gre[9] = 47;
-        assert_eq!(r.classify(&gre, all), Action::Drop(Reason::Protocol));
+        assert_eq!(
+            r.classify(Layer::Network, &gre, all),
+            Action::Drop(Reason::Protocol)
+        );
+    }
+    fn forward_rules(dhcp: DhcpMode) -> Rules {
+        Rules {
+            capture: CaptureMode::Forward,
+            ..rules(dhcp)
+        }
+    }
+
+    #[test]
+    fn replies_are_injected_on_the_layer_their_source_calls_for() {
+        let remote = Ipv4Addr::new(93, 184, 216, 34);
+        let own = Ipv4Addr::new(192, 168, 1, 50);
+        // Local mode: everything is an outbound packet of this PC.
+        let local = rules(DhcpMode::Tetherlink);
+        for src in [GW, own, remote] {
+            assert_eq!(local.reply_layer(src), Layer::Network, "{src}");
+        }
+        // Forward mode: only packets from other hosts are forwarded ones.
+        let forward = forward_rules(DhcpMode::Tetherlink);
+        assert_eq!(forward.reply_layer(GW), Layer::Network);
+        assert_eq!(forward.reply_layer(own), Layer::Network);
+        assert_eq!(forward.reply_layer(remote), Layer::Forward);
+        // A DNS answer sent from the address the client asked.
+        assert_eq!(
+            forward.reply_layer(Ipv4Addr::new(203, 0, 113, 8)),
+            Layer::Forward
+        );
+    }
+
+    #[test]
+    fn policy_is_the_same_on_both_layers() {
+        let r = forward_rules(DhcpMode::Tetherlink);
+        let leased = |ip: Ipv4Addr| ip == Ipv4Addr::from(CLIENT);
+        let cases = [
+            tcp(CLIENT, [198, 51, 100, 7], 443),
+            udp(CLIENT, [198, 51, 100, 7], 443, b"x"),
+            udp(CLIENT, [203, 0, 113, 8], 53, b"q"),
+            icmp(CLIENT, [198, 51, 100, 7]),
+            tcp(CLIENT, [192, 168, 1, 50], 8080),
+            tcp([192, 168, 137, 99], [198, 51, 100, 7], 443),
+            tcp([10, 0, 0, 5], [198, 51, 100, 7], 443),
+            tcp(CLIENT, [192, 168, 137, 50], 80),
+        ];
+        for packet in &cases {
+            assert_eq!(
+                r.classify(Layer::Forward, packet, leased),
+                r.classify(Layer::Network, packet, leased)
+            );
+            assert_eq!(
+                r.classify(Layer::Forward, packet, leased),
+                rules(DhcpMode::Tetherlink).classify(Layer::Network, packet, leased)
+            );
+        }
+        // Leases are enforced for forwarded packets too.
+        assert_eq!(
+            r.classify(
+                Layer::Forward,
+                &tcp([192, 168, 137, 99], [198, 51, 100, 7], 443),
+                leased
+            ),
+            Action::Drop(Reason::NotLeased)
+        );
+        assert_eq!(
+            r.classify(Layer::Forward, &tcp(CLIENT, [198, 51, 100, 7], 443), leased),
+            Action::Stack(Kind::Tcp)
+        );
+    }
+
+    #[test]
+    fn dhcp_is_only_recognised_on_the_network_layer() {
+        let r = forward_rules(DhcpMode::Tetherlink);
+        let to_remote = udp(CLIENT, [198, 51, 100, 7], 67, &[1; 240]);
+        assert_eq!(
+            r.classify(Layer::Network, &to_remote, all),
+            Action::Dhcp,
+            "as in local mode"
+        );
+        assert_eq!(
+            r.classify(Layer::Forward, &to_remote, all),
+            Action::Stack(Kind::Udp)
+        );
+    }
+
+    #[test]
+    fn forwarded_packets_to_this_pc_or_other_clients_are_still_blocked() {
+        let r = forward_rules(DhcpMode::Tetherlink);
+        for dst in [[192, 168, 137, 1], [192, 168, 1, 50], [192, 168, 137, 77]] {
+            assert_eq!(
+                r.classify(Layer::Forward, &tcp(CLIENT, dst, 8080), all),
+                Action::Drop(Reason::BlockedDestination),
+                "{dst:?}"
+            );
+        }
+        // Other protocols are taken (so Windows does not forward them) and dropped.
+        let mut gre = udp(CLIENT, [198, 51, 100, 7], 443, b"x");
+        gre[9] = 47;
+        assert_eq!(
+            r.classify(Layer::Forward, &gre, all),
+            Action::Drop(Reason::Protocol)
+        );
     }
 }

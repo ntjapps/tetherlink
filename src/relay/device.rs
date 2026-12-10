@@ -15,20 +15,23 @@ use tokio::{
 use tokio_util::sync::PollSender;
 
 use super::Shared;
-use crate::packet;
+use crate::{
+    divert::{Layer, Outgoing},
+    packet,
+};
 
 pub struct StackDevice {
     /// Packets captured from clients.
     from_clients: mpsc::Receiver<Vec<u8>>,
     /// Packets for the clients, to be injected.
-    to_clients: PollSender<Vec<u8>>,
+    to_clients: PollSender<Outgoing>,
     shared: Arc<Shared>,
 }
 
 impl StackDevice {
     pub fn new(
         from_clients: mpsc::Receiver<Vec<u8>>,
-        to_clients: mpsc::Sender<Vec<u8>>,
+        to_clients: mpsc::Sender<Outgoing>,
         shared: Arc<Shared>,
     ) -> Self {
         Self {
@@ -79,10 +82,19 @@ impl AsyncWrite for StackDevice {
             }
             Poll::Ready(Ok(())) => {}
         }
-        if let Some(ip) = packet::parse_ipv4(buf) {
-            self.shared.clients.record_down(ip.dst, buf.len());
-        }
-        match self.to_clients.send_item(buf.to_vec()) {
+        // The layer to inject on follows from where the packet comes from.
+        let layer = match packet::parse_ipv4(buf) {
+            Some(ip) => {
+                self.shared.clients.record_down(ip.dst, buf.len());
+                self.shared.rules.reply_layer(ip.src)
+            }
+            None => Layer::Network,
+        };
+        let outgoing = Outgoing {
+            layer,
+            packet: buf.to_vec(),
+        };
+        match self.to_clients.send_item(outgoing) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(_) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }

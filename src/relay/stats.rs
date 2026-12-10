@@ -28,6 +28,8 @@ impl Counter {
 #[derive(Debug, Default)]
 pub struct Counters {
     pub captured: Counter,
+    /// Of `captured`, those taken on the forward layer.
+    pub captured_forward: Counter,
     pub dhcp: Counter,
     pub tcp_flows: Counter,
     pub udp_flows: Counter,
@@ -80,10 +82,11 @@ impl Counters {
     /// The breakdown logged at debug level.
     pub fn breakdown(&self) -> String {
         format!(
-            "captured={} dhcp={} tcp_flows={} udp_flows={} dns_udp={} dns_tcp={} icmp={} \
+            "captured={} captured_forward={} dhcp={} tcp_flows={} udp_flows={} dns_udp={} dns_tcp={} icmp={} \
              tcp_connect_failed={} flow_limit={} udp_oversize={} | dropped: malformed={} \
              fragment={} oversize={} source={} not_leased={} blocked_destination={} protocol={}",
             self.captured.get(),
+            self.captured_forward.get(),
             self.dhcp.get(),
             self.tcp_flows.get(),
             self.udp_flows.get(),
