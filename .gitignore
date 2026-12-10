@@ -1,0 +1,5 @@
+/target
+/dist
+# Local runtime config: never commit (may hold network names/passwords)
+/tetherlink.toml
+*.log
