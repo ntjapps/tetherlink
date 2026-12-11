@@ -24,6 +24,13 @@ lease_hours = 12
 #   not apply.
 mode = "tetherlink"
 
+[radio]
+# While tetherlink runs it asks Windows to pause background Wi-Fi scanning and
+# turns Wi-Fi power saving off, which keeps the devices on the hotspot from being
+# dropped when this PC is also connected to a Wi-Fi network. Both are restored
+# on exit (and at the next start, if tetherlink was killed). false: change nothing.
+tune = true
+
 [capture]
 # "forward" (default): tetherlink temporarily enables IP forwarding on the hotspot
 #   interface only (nothing else, and not the global setting) and also captures

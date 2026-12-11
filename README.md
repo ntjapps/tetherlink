@@ -174,6 +174,19 @@ connection requests from nearby devices that never complete was seen to
 disconnect the other devices each time a request timed out, so it is off by
 default; devices joining with the SSID and passphrase do not need it.
 
+### Radio tuning
+
+The hotspot shares the PC's Wi-Fi radio. When the PC is also connected to a
+Wi-Fi network, background scanning and Wi-Fi power saving on that connection
+can interrupt the hotspot and make its devices drop off for a moment. While
+tetherlink runs it therefore asks Windows to pause background Wi-Fi scanning
+and disables Wi-Fi power saving; both are restored on exit (and, for the power
+setting, at the next start if tetherlink was killed, using a small
+`tetherlink-radio.json` next to the lease file). The log says what was
+applied. If Windows may still turn the Wi-Fi adapter off to save power, the
+log suggests clearing "Allow the computer to turn off this device to save
+power" for it in Device Manager. Set `radio.tune = false` to change nothing.
+
 ## GUI
 
 `tetherlink-gui.exe` is a small window with a tray icon around the same

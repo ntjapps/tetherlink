@@ -224,7 +224,11 @@ fn create_temp(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{suffix:08x}.tmp"));
         let tmp = PathBuf::from(name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),

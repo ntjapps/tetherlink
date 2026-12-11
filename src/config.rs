@@ -34,6 +34,8 @@ pub struct Config {
     #[serde(default)]
     pub capture: Capture,
     #[serde(default)]
+    pub radio: Radio,
+    #[serde(default)]
     pub clients: Clients,
 }
 
@@ -113,6 +115,26 @@ pub enum DhcpMode {
 pub struct Dhcp {
     #[serde(default)]
     pub mode: DhcpMode,
+}
+
+/// Keeping the Wi-Fi radio steady while the hotspot shares it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Radio {
+    /// While running, ask Windows to pause background Wi-Fi scanning and turn
+    /// Wi-Fi power saving off (both restored on exit).
+    #[serde(default = "default_true")]
+    pub tune: bool,
+}
+
+impl Default for Radio {
+    fn default() -> Self {
+        Self { tune: true }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// How the clients' packets are taken from Windows.
@@ -409,6 +431,21 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.contains("choose your own passphrase"), "{message}");
+    }
+
+    #[test]
+    fn radio_tuning_is_on_unless_turned_off() {
+        let base = "[hotspot]\nssid = \"x\"\npassphrase = \"12345678\"\n";
+        assert!(Config::parse(base).unwrap().radio.tune);
+        let off = format!("{base}[radio]\ntune = false\n");
+        assert!(!Config::parse(&off).unwrap().radio.tune);
+        let on = format!("{base}[radio]\n");
+        assert!(Config::parse(&on).unwrap().radio.tune);
+        assert!(Config::parse(&format!("{base}[radio]\ntune = \"no\"\n")).is_err());
+        assert!(Config::parse(&format!("{base}[radio]\nbogus = 1\n")).is_err());
+        let example = Config::parse(&example_with_own_passphrase()).unwrap();
+        assert!(example.radio.tune);
+        assert!(include_str!("../config.example.toml").contains("[radio]"));
     }
 
     #[test]

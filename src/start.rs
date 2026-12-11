@@ -36,7 +36,7 @@ use crate::{
     forwarding::{self, SystemInterfaces},
     hotspot::{Hotspot, RestartPolicy},
     instance::{self, Kind},
-    netif,
+    netif, radio,
     relay::{Relay, RelayConfig},
     status::{Phase, StatusHandle},
 };
@@ -135,6 +135,11 @@ async fn serve_inner(
     // A run that was killed in forward mode may have left forwarding enabled.
     if let Err(e) = forwarding::recover(&SystemInterfaces, &forwarding::marker_path(&lease_path)) {
         warn!("could not restore IP forwarding left on by an earlier run: {e:#}");
+    }
+    // Likewise Wi-Fi power saving: put back whatever the setting is, even if
+    // radio tuning is off now.
+    if let Err(e) = radio::recover(&radio::SystemPower, &radio::marker_path(&lease_path)) {
+        warn!("could not restore the Wi-Fi power saving left by an earlier run: {e:#}");
     }
 
     let subnet = cfg.network.subnet()?;
@@ -332,6 +337,14 @@ async fn session(
             )?)
         }
     };
+
+    // Declared after forwarding, so it is dropped before it; everything here
+    // goes before the hotspot stops. It never fails: what cannot be done is
+    // logged and skipped.
+    let _radio = cfg
+        .radio
+        .tune
+        .then(|| radio::apply_system(&radio::marker_path(lease_path)));
 
     match cfg.dhcp.mode {
         DhcpMode::Tetherlink => info!(

@@ -23,6 +23,7 @@ mod mac;
 mod netif;
 mod packet;
 mod ping;
+mod radio;
 mod relay;
 pub mod settings;
 pub mod start;
