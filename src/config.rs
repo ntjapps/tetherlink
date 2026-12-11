@@ -1,9 +1,25 @@
-use std::{net::Ipv4Addr, path::Path};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 use crate::mac::Mac;
+
+/// Config file name used when no path is given.
+pub const DEFAULT_FILE: &str = "tetherlink.toml";
+
+/// The passphrase in `config.example.toml`: public, so never accepted.
+pub const EXAMPLE_PASSPHRASE: &str = "change-me-please";
+
+/// The config file that belongs to an executable: `tetherlink.toml` in the
+/// same folder (not the working directory, which is arbitrary for an elevated
+/// program).
+pub fn default_path(exe: &Path) -> PathBuf {
+    exe.with_file_name(DEFAULT_FILE)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +33,8 @@ pub struct Config {
     pub dhcp: Dhcp,
     #[serde(default)]
     pub capture: Capture,
+    #[serde(default)]
+    pub radio: Radio,
     #[serde(default)]
     pub clients: Clients,
 }
@@ -99,6 +117,26 @@ pub struct Dhcp {
     pub mode: DhcpMode,
 }
 
+/// Keeping the Wi-Fi radio steady while the hotspot shares it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Radio {
+    /// While running, ask Windows to pause background Wi-Fi scanning and turn
+    /// Wi-Fi power saving off (both restored on exit).
+    #[serde(default = "default_true")]
+    pub tune: bool,
+}
+
+impl Default for Radio {
+    fn default() -> Self {
+        Self { tune: true }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// How the clients' packets are taken from Windows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,6 +150,16 @@ pub enum CaptureMode {
     /// itself forwards nothing.
     #[default]
     Forward,
+}
+
+impl CaptureMode {
+    /// The value written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Local => "local",
+            CaptureMode::Forward => "forward",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -240,8 +288,17 @@ fn is_wpa_passphrase_byte(byte: u8) -> bool {
 /// so it is never used; messages about a line that mentions the passphrase
 /// are replaced too, as type errors quote the value they rejected.
 fn describe_parse_error(text: &str, error: &toml::de::Error) -> String {
-    let Some(span) = error.span() else {
-        return error.message().to_owned();
+    describe_error_at(text, error.span(), error.message())
+}
+
+/// `describe_parse_error` for any TOML parser's span and message.
+pub(crate) fn describe_error_at(
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    message: &str,
+) -> String {
+    let Some(span) = span else {
+        return message.to_owned();
     };
     let before = text.get(..span.start).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
@@ -250,7 +307,7 @@ fn describe_parse_error(text: &str, error: &toml::de::Error) -> String {
     let message = if source_line.to_lowercase().contains("passphrase") {
         "invalid passphrase entry (value not shown)"
     } else {
-        error.message()
+        message
     };
     format!("{message} (line {line}, column {column})")
 }
@@ -278,6 +335,9 @@ impl Config {
         if !(8..=63).contains(&passphrase.len()) || !passphrase.bytes().all(is_wpa_passphrase_byte)
         {
             bail!("hotspot.passphrase must be 8-63 printable ASCII characters (WPA2)");
+        }
+        if passphrase == EXAMPLE_PASSPHRASE {
+            bail!("hotspot.passphrase is still the example value: choose your own passphrase");
         }
         self.validate_network()?;
         if !(1..=86_400).contains(&self.udp.idle_timeout_secs) {
@@ -322,13 +382,70 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The example config with a passphrase of one's own, as a user edits it.
+    fn example_with_own_passphrase() -> String {
+        include_str!("../config.example.toml").replace(EXAMPLE_PASSPHRASE, "my-own-passphrase")
+    }
+
+    #[test]
+    fn default_config_sits_next_to_the_executable() {
+        assert_eq!(
+            default_path(Path::new("/opt/tetherlink/tetherlink.exe")),
+            Path::new("/opt/tetherlink/tetherlink.toml")
+        );
+        assert_eq!(
+            default_path(Path::new("tetherlink.exe")),
+            Path::new("tetherlink.toml")
+        );
+    }
+
     #[test]
     fn example_config_parses() {
-        let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let cfg = Config::parse(&example_with_own_passphrase()).unwrap();
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
         assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
         assert_eq!(cfg.capture.mode, CaptureMode::Forward);
+    }
+
+    #[test]
+    fn the_example_passphrase_is_refused() {
+        let err = Config::parse(include_str!("../config.example.toml")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("hotspot.passphrase"), "{message}");
+        assert!(message.contains("example"), "{message}");
+        assert!(message.contains("choose your own"), "{message}");
+        let text = "[hotspot]\nssid = \"x\"\npassphrase = \"change-me-please\"\n";
+        assert!(Config::parse(text).is_err());
+        // Only that exact value: a passphrase that merely contains it is fine.
+        let text = "[hotspot]\nssid = \"x\"\npassphrase = \"change-me-please2\"\n";
+        Config::parse(text).unwrap();
+    }
+
+    #[test]
+    fn loading_the_example_file_tells_the_user_to_change_the_passphrase() {
+        let name = format!("tetherlink-example-{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, include_str!("../config.example.toml")).unwrap();
+        let result = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("choose your own passphrase"), "{message}");
+    }
+
+    #[test]
+    fn radio_tuning_is_on_unless_turned_off() {
+        let base = "[hotspot]\nssid = \"x\"\npassphrase = \"12345678\"\n";
+        assert!(Config::parse(base).unwrap().radio.tune);
+        let off = format!("{base}[radio]\ntune = false\n");
+        assert!(!Config::parse(&off).unwrap().radio.tune);
+        let on = format!("{base}[radio]\n");
+        assert!(Config::parse(&on).unwrap().radio.tune);
+        assert!(Config::parse(&format!("{base}[radio]\ntune = \"no\"\n")).is_err());
+        assert!(Config::parse(&format!("{base}[radio]\nbogus = 1\n")).is_err());
+        let example = Config::parse(&example_with_own_passphrase()).unwrap();
+        assert!(example.radio.tune);
+        assert!(include_str!("../config.example.toml").contains("[radio]"));
     }
 
     #[test]
@@ -565,7 +682,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_passphrase() {
-        let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let cfg = Config::parse(&example_with_own_passphrase()).unwrap();
         let shown = format!("{cfg:#?}");
         assert!(!shown.contains(&cfg.hotspot.passphrase));
         assert!(shown.contains("<hidden>"));

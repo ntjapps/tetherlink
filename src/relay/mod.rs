@@ -60,7 +60,10 @@ use crate::{
     divert::{self, Captured, Layer, Outgoing, Wire, WireIo},
     dns::Dns,
     packet, ping,
+    status::{Traffic, TrafficSource},
 };
+
+pub use self::stats::human_bytes;
 
 /// Link MTU of the hotspot network.
 const MTU: usize = 1500;
@@ -105,6 +108,22 @@ struct Shared {
     rules: Rules,
     udp_idle: Duration,
     pings: Arc<Semaphore>,
+}
+
+impl TrafficSource for Shared {
+    fn traffic(&self) -> Vec<Traffic> {
+        self.clients
+            .snapshot()
+            .into_iter()
+            .map(|(ip, c)| Traffic {
+                ip,
+                up_bytes: c.up_bytes,
+                down_bytes: c.down_bytes,
+                flows: c.flows,
+                active_flows: self.flows.active(ip),
+            })
+            .collect()
+    }
 }
 
 pub struct Relay {
@@ -185,6 +204,12 @@ impl Relay {
                 last_flow_limit_warning: None,
             },
         })
+    }
+
+    /// Live per-client counters, for a status display. Drop it before the
+    /// relay: it keeps the relay's shared state alive.
+    pub fn traffic_source(&self) -> Arc<dyn TrafficSource> {
+        self.shared.clone()
     }
 
     /// Relay until the capture or the stack stops (the error says why).

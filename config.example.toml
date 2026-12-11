@@ -4,7 +4,7 @@
 
 [hotspot]
 ssid = "tetherlink"
-passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters
+passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters; change it: this value is refused
 # Answer Wi-Fi Direct connection requests. Devices that join with the SSID and
 # passphrase do not need this; leave it off unless a device only connects
 # through Wi-Fi Direct. Requests that never complete can drop the other devices.
@@ -23,6 +23,13 @@ lease_hours = 12
 #   relays every packet from the hotspot subnet and clients.allow/block do
 #   not apply.
 mode = "tetherlink"
+
+[radio]
+# While tetherlink runs it asks Windows to pause background Wi-Fi scanning and
+# turns Wi-Fi power saving off, which keeps the devices on the hotspot from being
+# dropped when this PC is also connected to a Wi-Fi network. Both are restored
+# on exit (and at the next start, if tetherlink was killed). false: change nothing.
+tune = true
 
 [capture]
 # "forward" (default): tetherlink temporarily enables IP forwarding on the hotspot

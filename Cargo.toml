@@ -1,6 +1,6 @@
 [package]
 name = "tetherlink"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Windows hotspot that shares the PC's own connection through a user-space network stack"
@@ -9,16 +9,25 @@ repository = "https://github.com/ntjapps/tetherlink"
 readme = "README.md"
 publish = false
 
+[[bin]]
+# The GUI's manifest asks for administrator rights, so its (empty) test
+# harness must not be built: `cargo test` could not start it unelevated.
+name = "tetherlink-gui"
+path = "src/bin/tetherlink-gui/main.rs"
+test = false
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dhcproto = "0.14"
+getrandom = "0.3"
 ipstack = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 toml = "0.8"
+toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -39,13 +48,29 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinSock",
+    "Win32_Security",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+# GUI (src/bin/tetherlink-gui): never built on other platforms, so a Linux
+# `cargo test` needs no GUI system libraries. eframe 0.32 and tray-icon 0.24
+# are the newest releases that build with the crate's rust-version.
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow"] }
+tray-icon = { version = "0.24", default-features = false }
+raw-window-handle = "0.6"
+
+# Not only for Windows hosts: the build script decides by the target.
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 etherparse = { version = "0.21", default-features = false, features = ["std"] }
