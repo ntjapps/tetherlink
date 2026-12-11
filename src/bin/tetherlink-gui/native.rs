@@ -81,7 +81,7 @@ pub fn stop_engine_when_the_session_ends(window: Window, controller: Controller)
     if ENGINE.set(controller).is_err() {
         return;
     }
-    let procedure = session_proc as usize as isize;
+    let procedure = session_proc as *const () as isize;
     // SAFETY: `session_proc` has the window procedure signature and forwards
     // everything to the procedure it replaces.
     let previous = unsafe { SetWindowLongPtrW(window.hwnd(), GWLP_WNDPROC, procedure) };
