@@ -1,14 +1,18 @@
 //! The notification-area icon: left click opens the window, the menu offers
 //! Open, Start/Stop and Quit, and the tooltip says what the engine is doing.
 //!
-//! Menu and icon events are queued and handled by the window's `update`; the
-//! event handlers also ask egui to repaint so that happens at once.
+//! The handlers run on the event-loop thread whether or not eframe is drawing
+//! the window, and a hidden window is not drawn: so they do not wait for
+//! `update`. Start/Stop goes straight to the controller, and Open and Quit show
+//! the window natively; only then is a request queued for `update`, which
+//! brings eframe's own idea of the window in line and does the closing.
 
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 use anyhow::{Context, Result};
 use eframe::egui;
 use tetherlink::{
+    controller::Controller,
     icon,
     status::{Phase, Snapshot},
 };
@@ -17,20 +21,62 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
+use crate::native::Window;
+
 const ICON_SIZE: u32 = 32;
 
+/// What the window has still to do after a tray click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
+pub enum Request {
     Open,
-    /// Start the hotspot if it is stopped, stop it otherwise.
-    ToggleHotspot,
+    /// The engine is stopping; close the window once it is done.
     Quit,
+}
+
+/// What a tray click does, from any thread.
+#[derive(Clone)]
+struct Responder {
+    window: Option<Window>,
+    controller: Controller,
+    ctx: egui::Context,
+    requests: Sender<Request>,
+}
+
+impl Responder {
+    fn reveal(&self) {
+        if let Some(window) = self.window {
+            window.reveal();
+        }
+    }
+
+    fn open(&self) {
+        self.reveal();
+        self.request(Request::Open);
+    }
+
+    /// Start the hotspot if it is stopped, stop it otherwise.
+    fn toggle(&self) {
+        self.controller.toggle();
+        self.ctx.request_repaint();
+    }
+
+    fn quit(&self) {
+        // The window comes up so that it runs again and can close itself.
+        self.reveal();
+        self.controller.stop();
+        self.request(Request::Quit);
+    }
+
+    fn request(&self, request: Request) {
+        let _ = self.requests.send(request);
+        self.ctx.request_repaint();
+    }
 }
 
 pub struct Tray {
     icon: TrayIcon,
     toggle: MenuItem,
-    actions: Receiver<Action>,
+    requests: Receiver<Request>,
     tooltip: String,
     active: bool,
     toggle_text: &'static str,
@@ -38,7 +84,11 @@ pub struct Tray {
 
 impl Tray {
     /// Must run on the thread of the window's event loop.
-    pub fn new(ctx: &egui::Context) -> Result<Self> {
+    pub fn new(
+        ctx: &egui::Context,
+        window: Option<Window>,
+        controller: Controller,
+    ) -> Result<Self> {
         let open = MenuItem::with_id("open", "Open tetherlink", true, None);
         let toggle = MenuItem::with_id("toggle", "Start hotspot", true, None);
         let quit = MenuItem::with_id("quit", "Quit", true, None);
@@ -47,20 +97,23 @@ impl Tray {
         menu.append_items(&[&open, &toggle, &separator, &quit])
             .context("building the tray menu")?;
 
-        let (sender, actions) = channel();
-        let menu_sender = sender.clone();
-        let menu_ctx = ctx.clone();
+        let (requests, queue) = channel();
+        let responder = Responder {
+            window,
+            controller,
+            ctx: ctx.clone(),
+            requests,
+        };
+        let menu_responder = responder.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let action = match event.id.0.as_str() {
-                "open" => Action::Open,
-                "toggle" => Action::ToggleHotspot,
-                "quit" => Action::Quit,
-                _ => return,
-            };
-            let _ = menu_sender.send(action);
-            menu_ctx.request_repaint();
+            let id = event.id.0.as_str();
+            match id {
+                "open" => menu_responder.open(),
+                "toggle" => menu_responder.toggle(),
+                "quit" => menu_responder.quit(),
+                _ => {}
+            }
         }));
-        let click_ctx = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -68,8 +121,7 @@ impl Tray {
                 ..
             } = event
             {
-                let _ = sender.send(Action::Open);
-                click_ctx.request_repaint();
+                responder.open();
             }
         }));
 
@@ -84,16 +136,16 @@ impl Tray {
         Ok(Self {
             icon: builder.build().context("creating the tray icon")?,
             toggle,
-            actions,
+            requests: queue,
             tooltip,
             active: false,
             toggle_text: "Start hotspot",
         })
     }
 
-    /// What was clicked since the last call.
-    pub fn take_actions(&self) -> Vec<Action> {
-        self.actions.try_iter().collect()
+    /// What the window is left to do since the last call.
+    pub fn take_requests(&self) -> Vec<Request> {
+        self.requests.try_iter().collect()
     }
 
     /// Bring the tooltip, the icon colour and the Start/Stop item in line with

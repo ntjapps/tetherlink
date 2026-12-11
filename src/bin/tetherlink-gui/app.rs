@@ -3,9 +3,13 @@
 //!
 //! `update` runs about once a second (and on every click or tray event). It
 //! only reads the engine's `StatusHandle`; starting and stopping hand the work
-//! to the engine thread and return at once.
+//! to the engine thread and return at once. The tray's Start/Stop acts on the
+//! controller by itself, so it works while this window is hidden.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText};
@@ -17,9 +21,17 @@ use tetherlink::{
     status::{human_bytes, ClientRow, Phase, Snapshot, StatusHandle},
 };
 
-use crate::tray::{Action, Tray};
+use crate::{
+    native::{self, Window},
+    tray::{Request, Tray},
+};
 
 const REFRESH: Duration = Duration::from_secs(1);
+/// While quitting: how often to look whether the engine has stopped.
+const QUIT_POLL: Duration = Duration::from_millis(100);
+/// How long Quit (and closing the window) waits for the engine to tear the
+/// hotspot down before exiting anyway.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 const GREEN: Color32 = Color32::from_rgb(74, 190, 110);
 const AMBER: Color32 = Color32::from_rgb(230, 170, 60);
 const RED: Color32 = Color32::from_rgb(235, 100, 90);
@@ -40,30 +52,48 @@ pub struct App {
     /// The settings on disk, and the form being edited.
     saved: Settings,
     form: Settings,
+    /// What the running hotspot was started with, which is not what `saved`
+    /// says once changes were saved meanwhile. None while stopped.
+    running_with: Option<Settings>,
+    /// The form as last validated, and what that found: validating parses the
+    /// whole config, so it is redone only when the form changes.
+    checked: Settings,
+    problem: Option<String>,
     show_passphrase: bool,
     notice: Option<Notice>,
-    /// Quit was chosen: the engine is stopping, then the window closes.
-    quitting: bool,
+    /// The log lines on screen, and how many had been logged by then.
+    shown_log: Vec<String>,
+    shown_log_pushed: u64,
+    /// Set once Quit was chosen: the engine is stopping, then the window
+    /// closes, at the latest at this time.
+    quit_deadline: Option<Instant>,
 }
 
 impl App {
     pub fn new(
-        ctx: &egui::Context,
+        cc: &eframe::CreationContext<'_>,
         controller: Controller,
         logs: LogBuffer,
         settings: Result<Settings>,
     ) -> Self {
-        let tray = match Tray::new(ctx) {
+        let window = Window::of(cc);
+        if let Some(window) = window {
+            native::stop_engine_when_the_session_ends(window, controller.clone());
+        }
+        let tray = match Tray::new(&cc.egui_ctx, window, controller.clone()) {
             Ok(tray) => Some(tray),
             Err(e) => {
                 tracing::warn!("no tray icon: {e:#}");
                 None
             }
         };
-        let (saved, notice) = match settings {
+        let (saved, mut notice) = match settings {
             Ok(settings) => (settings, None),
             Err(e) => (Settings::default(), Some(Notice::Failed(format!("{e:#}")))),
         };
+        if notice.is_none() && !controller.config_path().exists() {
+            notice = create_config(&saved, controller.config_path());
+        }
         Self {
             status: controller.status(),
             config_path: controller.config_path().to_path_buf(),
@@ -71,44 +101,67 @@ impl App {
             logs,
             tray,
             form: saved.clone(),
+            running_with: None,
+            problem: problem_of(&saved),
+            checked: saved.clone(),
             saved,
             show_passphrase: false,
             notice,
-            quitting: false,
+            shown_log: Vec::new(),
+            shown_log_pushed: 0,
+            quit_deadline: None,
         }
     }
 
-    fn handle_tray(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+    fn handle_tray(&mut self, ctx: &egui::Context) {
         let Some(tray) = &self.tray else {
             return;
         };
-        for action in tray.take_actions() {
-            match action {
-                Action::Open => show_window(ctx),
-                Action::ToggleHotspot => self.toggle(&snapshot.phase),
-                Action::Quit => self.begin_quit(ctx),
+        for request in tray.take_requests() {
+            match request {
+                Request::Open => show_window(ctx),
+                Request::Quit => self.begin_quit(ctx),
             }
         }
     }
 
-    fn toggle(&mut self, phase: &Phase) {
-        match phase {
-            Phase::Stopped { .. } => self.controller.start(),
-            Phase::Stopping => {}
-            _ => self.controller.stop(),
+    /// Remember what a run was started with, from when it is first seen until
+    /// it has stopped. The engine reads the config file as it starts, so that
+    /// is where to look (the file only lacks when the engine could not have
+    /// started).
+    fn track_run(&mut self, phase: &Phase) {
+        if !phase.is_active() {
+            self.running_with = None;
+        } else if self.running_with.is_none() {
+            let loaded = if self.config_path.is_file() {
+                Settings::load(&self.config_path).ok()
+            } else {
+                None
+            };
+            self.running_with = Some(loaded.unwrap_or_else(|| self.saved.clone()));
+        }
+    }
+
+    /// True if the running hotspot was started with other settings than the
+    /// ones saved now.
+    fn saved_since_start(&self) -> bool {
+        match &self.running_with {
+            Some(run) => *run != self.saved,
+            None => false,
         }
     }
 
     /// Stop the engine (the window stays up to show it) and close when done.
     fn begin_quit(&mut self, ctx: &egui::Context) {
-        self.quitting = true;
+        let deadline = Instant::now() + STOP_WAIT;
+        self.quit_deadline.get_or_insert(deadline);
         self.controller.stop();
         show_window(ctx);
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if self.quitting {
-            if !self.controller.is_active() {
+        if let Some(deadline) = self.quit_deadline {
+            if !self.controller.is_active() || Instant::now() >= deadline {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -164,11 +217,16 @@ impl App {
     }
 
     fn hotspot(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        // While it runs: what it was started with, not what was saved since.
+        let (ssid, passphrase) = {
+            let shown = self.running_with.as_ref().unwrap_or(&self.saved);
+            (shown.ssid.clone(), shown.passphrase.clone())
+        };
         let running_name = snapshot.phase.is_active() && !snapshot.ssid.is_empty();
         let name = if running_name {
-            &snapshot.ssid
+            snapshot.ssid.clone()
         } else {
-            &self.saved.ssid
+            ssid
         };
         egui::Grid::new("hotspot").num_columns(2).show(ui, |ui| {
             ui.label("Network name");
@@ -177,17 +235,21 @@ impl App {
 
             ui.label("Passphrase");
             ui.horizontal(|ui| {
+                if passphrase.is_empty() {
+                    ui.weak("not set");
+                    return;
+                }
                 let shown = if self.show_passphrase {
-                    self.saved.passphrase.clone()
+                    passphrase.clone()
                 } else {
-                    "*".repeat(self.saved.passphrase.chars().count().min(16))
+                    "*".repeat(passphrase.chars().count().min(16))
                 };
                 ui.monospace(shown);
                 if ui.small_button(show_label(self.show_passphrase)).clicked() {
                     self.show_passphrase = !self.show_passphrase;
                 }
                 if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(self.saved.passphrase.clone());
+                    ui.ctx().copy_text(passphrase.clone());
                 }
             });
             ui.end_row();
@@ -198,6 +260,9 @@ impl App {
                 ui.end_row();
             }
         });
+        if self.saved_since_start() {
+            ui.weak("Saved changes apply the next time the hotspot starts.");
+        }
     }
 
     fn devices(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
@@ -261,13 +326,16 @@ impl App {
             capture_picker(ui, &mut self.form.capture);
             ui.end_row();
         });
-        let problem = self.form.validate().err().map(|e| format!("{e:#}"));
-        if let Some(problem) = &problem {
+        if self.form != self.checked {
+            self.checked = self.form.clone();
+            self.problem = problem_of(&self.form);
+        }
+        if let Some(problem) = &self.problem {
             ui.label(RichText::new(problem).color(RED));
         }
         ui.horizontal(|ui| {
             let save = egui::Button::new("Save");
-            if ui.add_enabled(problem.is_none(), save).clicked() {
+            if ui.add_enabled(self.problem.is_none(), save).clicked() {
                 self.save();
             }
             if ui.button("Revert").clicked() {
@@ -297,17 +365,23 @@ impl App {
         }
     }
 
-    fn log(&self, ui: &mut egui::Ui) {
+    fn log(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Log")
             .default_open(false)
             .show(ui, |ui| self.log_lines(ui));
     }
 
-    fn log_lines(&self, ui: &mut egui::Ui) {
+    fn log_lines(&mut self, ui: &mut egui::Ui) {
+        // Copy the lines only when there are new ones.
+        let pushed = self.logs.pushed();
+        if pushed != self.shown_log_pushed {
+            self.shown_log = self.logs.lines();
+            self.shown_log_pushed = pushed;
+        }
         let area = egui::ScrollArea::vertical().id_salt("log");
         area.max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-            for line in self.logs.lines() {
-                ui.monospace(line);
+            for line in &self.shown_log {
+                ui.monospace(line.as_str());
             }
         });
     }
@@ -315,10 +389,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let snapshot = self.status.snapshot();
-        self.handle_tray(ctx, &snapshot);
+        self.handle_tray(ctx);
         self.handle_close(ctx);
         let snapshot = self.status.snapshot();
+        self.track_run(&snapshot.phase);
         if let Some(tray) = &mut self.tray {
             tray.show(&snapshot);
         }
@@ -329,7 +403,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.quitting {
+            if self.quit_deadline.is_some() {
                 ui.label("Stopping the hotspot before quitting...");
                 return;
             }
@@ -342,15 +416,40 @@ impl eframe::App for App {
                 self.log(ui);
             });
         });
-        ctx.request_repaint_after(REFRESH);
+        let wait = if self.quit_deadline.is_some() {
+            QUIT_POLL
+        } else {
+            REFRESH
+        };
+        ctx.request_repaint_after(wait);
     }
 }
 
 impl Drop for App {
-    /// However the window ends, the hotspot is torn down first.
+    /// However the window ends, the hotspot is torn down first (for as long as
+    /// Quit allows, at most).
     fn drop(&mut self) {
-        self.controller.stop_and_wait();
+        let wait = self
+            .quit_deadline
+            .map_or(STOP_WAIT, |at| at.saturating_duration_since(Instant::now()));
+        self.controller.stop_and_wait(wait);
     }
+}
+
+/// A first run has no config file: write the one the window shows.
+fn create_config(settings: &Settings, path: &Path) -> Option<Notice> {
+    match settings.save(path) {
+        Ok(()) => {
+            tracing::info!("created {}", path.display());
+            None
+        }
+        Err(e) => Some(Notice::Failed(format!("{e:#}"))),
+    }
+}
+
+/// Why the settings would be refused, if they would.
+fn problem_of(settings: &Settings) -> Option<String> {
+    settings.validate().err().map(|e| format!("{e:#}"))
 }
 
 fn show_window(ctx: &egui::Context) {

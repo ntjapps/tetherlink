@@ -69,11 +69,13 @@ exclusion for the folder usually helps.
 
 ## Usage
 
-1. Download a build and unzip it; keep `WinDivert.dll` and `WinDivert64.sys`
-   next to `tetherlink.exe`.
+1. Download a build and unzip it into a folder that only administrators can
+   write to (the programs run with administrator rights and load files from
+   their own folder); keep `WinDivert.dll` and `WinDivert64.sys` next to
+   `tetherlink.exe`.
 2. Copy `config.example.toml` to `tetherlink.toml` next to `tetherlink.exe`
    and set the network name and passphrase (8-63 printable ASCII
-   characters). Without `--config <path>`, tetherlink reads
+   characters; the example's passphrase is refused, choose your own). Without `--config <path>`, tetherlink reads
    `tetherlink.toml` from the folder that holds the executable, whatever the
    terminal's current directory is.
 3. From an elevated terminal:
@@ -179,20 +181,26 @@ engine as `tetherlink start`. Start it by double-clicking it; Windows asks for
 administrator rights (the prompt is part of the program, it needs them for the
 same reasons as the command line). Keep it in the folder with
 `WinDivert.dll` and `WinDivert64.sys`, like `tetherlink.exe`. It reads and
-writes `tetherlink.toml` in its own folder.
+writes `tetherlink.toml` in its own folder; on the first start, when there is
+none, it creates one with a randomly generated passphrase.
 
 - Header: the state (stopped, starting, running, restarting, stopping; a
   failure is shown with its reason) and a Start/Stop button. Starting and
   stopping never freeze the window.
 - Hotspot: the network name and the passphrase, which is hidden until you
-  press Show; Copy puts it on the clipboard.
+  press Show. Copy puts the passphrase on the clipboard, where other programs
+  and the clipboard history can read it. While the hotspot runs this shows what
+  it was started with; settings saved since apply the next time it starts.
 - Devices: address, MAC address and host name (when the device was given an
   address by tetherlink), bytes sent and received and open flows per device,
-  refreshed every second.
+  refreshed every second. A device counts as connected while it has had
+  traffic in the last minute or was given or renewed an address during this
+  run.
 - Settings: network name, passphrase and capture mode. They are checked with
   the same rules as the config file and written into `tetherlink.toml`; all
   other settings and the comments in the file are kept, and a missing file is
-  created from the example. Changes apply the next time the hotspot starts.
+  created from the example. The passphrase of the example config is refused.
+  Changes apply the next time the hotspot starts.
 - Log: the last 500 lines at info level and above (set `RUST_LOG` for more
   detail).
 
@@ -201,7 +209,8 @@ arrow). The tray icon turns green while the hotspot runs, its tooltip shows
 the state and the number of devices, a click opens the window again, and its
 menu has Open, Start/Stop and Quit. Quit stops the hotspot with the same
 cleanup as Ctrl+C in `tetherlink start` (capture first, forwarding restored,
-access point stopped) and then exits.
+access point stopped) and then exits, waiting at most ten seconds. Logging
+off or shutting down Windows stops the hotspot the same way.
 
 Only one hotspot can run at a time: if `tetherlink start` or another window is
 already running, the second one says so instead of starting.
@@ -217,7 +226,9 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 This builds `tetherlink.exe` and `tetherlink-gui.exe`; both are in the
 release package. The GUI's icon and administrator manifest are embedded when
-building on Windows (the resource compiler from the Windows SDK is needed).
+building on Windows (the resource compiler from the Windows SDK is needed;
+without it the build warns and the GUI is built without the manifest, so it
+does not ask for administrator rights itself).
 
 ## License
 

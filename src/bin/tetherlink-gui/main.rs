@@ -6,14 +6,21 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod native;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]
 fn main() {
     use tetherlink::{config, controller::Controller, icon, instance, logbuf, settings::Settings};
 
+    // Before anything loads a DLL.
+    let dll_search = native::harden_dll_search();
     let logs = logbuf::LogBuffer::new(logbuf::DEFAULT_LINES);
     logbuf::install(&logs);
+    if let Err(e) = dll_search {
+        tracing::warn!("could not restrict where DLLs are loaded from: {e}");
+    }
 
     // The engine takes its own lock when it starts; this one keeps a second
     // window (and a second tray icon) from opening at all.
@@ -60,7 +67,7 @@ fn main() {
         "tetherlink",
         options,
         Box::new(move |cc| {
-            let app = app::App::new(&cc.egui_ctx, controller, logs, settings);
+            let app = app::App::new(cc, controller, logs, settings);
             Ok(Box::new(app))
         }),
     );
