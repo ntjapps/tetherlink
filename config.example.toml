@@ -5,6 +5,10 @@
 [hotspot]
 ssid = "tetherlink"
 passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters
+# Answer Wi-Fi Direct connection requests. Devices that join with the SSID and
+# passphrase do not need this; leave it off unless a device only connects
+# through Wi-Fi Direct. Requests that never complete can drop the other devices.
+wifi_direct_connections = false
 
 [network]
 subnet = "192.168.137.0/24"       # CIDR, prefix /8 to /30; the gateway is the first host (.1)

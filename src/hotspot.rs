@@ -2,12 +2,14 @@
 //! mode, which makes Windows broadcast an ordinary WPA2 network that any
 //! device can join with the SSID and passphrase.
 //!
-//! Like Microsoft's legacy access point sample, a `WiFiDirectConnectionListener`
-//! is created once the publisher has started, and each connection request is
-//! answered with `WiFiDirectDevice::FromIdAsync`; the devices are kept open for
-//! as long as the access point runs. Legacy-mode clients are authenticated by
-//! the Wi-Fi stack itself, so the listener may never fire for them, but it is
-//! what the platform expects of a Wi-Fi Direct group owner.
+//! Legacy-mode clients are authenticated by the Wi-Fi stack itself and need
+//! nothing more. Only with `hotspot.wifi_direct_connections = true` is a
+//! `WiFiDirectConnectionListener` created once the publisher has started, as
+//! in Microsoft's legacy access point sample: each connection request is
+//! answered with `WiFiDirectDevice::FromIdAsync` and the devices are kept open
+//! for as long as the access point runs. It is off by default because a
+//! request that never completes, cancelled after `CONNECT_TIMEOUT`, was seen
+//! to disconnect the legacy clients at that moment.
 //!
 //! A `Hotspot` is one publisher. When Windows aborts or stops it the whole
 //! object is dropped and a fresh one is created (the sample never starts the
@@ -115,7 +117,11 @@ mod win {
     impl Hotspot {
         /// Create a new publisher, start advertising and wait until Windows
         /// reports the access point is up.
-        pub async fn start(ssid: &str, passphrase: &str) -> Result<Self> {
+        pub async fn start(
+            ssid: &str,
+            passphrase: &str,
+            wifi_direct_connections: bool,
+        ) -> Result<Self> {
             // WinRT needs the thread to be in the multithreaded apartment. An
             // error just means COM was already initialised, which is fine.
             // SAFETY: plain COM/WinRT initialisation call with a valid flag.
@@ -161,12 +167,16 @@ mod win {
             }
             info!(ssid, "hotspot is up");
 
-            let connections = match ConnectionWatch::start() {
-                Ok(watch) => Some(watch),
-                Err(e) => {
-                    warn!("not listening for Wi-Fi Direct connection requests: {e:#}");
-                    None
+            let connections = if wifi_direct_connections {
+                match ConnectionWatch::start() {
+                    Ok(watch) => Some(watch),
+                    Err(e) => {
+                        warn!("not listening for Wi-Fi Direct connection requests: {e:#}");
+                        None
+                    }
                 }
+            } else {
+                None
             };
             Ok(Self {
                 publisher,
@@ -347,7 +357,11 @@ mod other {
     pub enum Hotspot {}
 
     impl Hotspot {
-        pub async fn start(_ssid: &str, _passphrase: &str) -> Result<Self> {
+        pub async fn start(
+            _ssid: &str,
+            _passphrase: &str,
+            _wifi_direct_connections: bool,
+        ) -> Result<Self> {
             bail!("tetherlink runs on Windows only")
         }
 

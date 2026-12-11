@@ -163,6 +163,13 @@ issue with the log, and try `dhcp.mode = "windows"` only if the device does
 not get an address at all. If `capture.mode` is set to `"local"`, set it to
 `"forward"` (the default) first.
 
+If devices drop off the hotspot now and then (a phone reports "IP
+configuration failure" or "no internet" and reconnects or gives up), check
+whether `hotspot.wifi_direct_connections` is on. Answering Wi-Fi Direct
+connection requests from nearby devices that never complete was seen to
+disconnect the other devices each time a request timed out, so it is off by
+default; devices joining with the SSID and passphrase do not need it.
+
 ## Building
 
 Builds run on GitHub Actions (`Build (Windows)` workflow, started manually).

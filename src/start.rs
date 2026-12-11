@@ -166,7 +166,12 @@ async fn session(
 ) -> Result<Infallible> {
     let gateway = subnet.gateway();
     let adapters_before = netif::list_adapters()?;
-    let mut hotspot = Hotspot::start(&cfg.hotspot.ssid, &cfg.hotspot.passphrase).await?;
+    let mut hotspot = Hotspot::start(
+        &cfg.hotspot.ssid,
+        &cfg.hotspot.passphrase,
+        cfg.hotspot.wifi_direct_connections,
+    )
+    .await?;
 
     let adapter = netif::wait_for_hotspot_adapter(&adapters_before, ADAPTER_TIMEOUT).await?;
     let luid = format!("{:#x}", adapter.luid);
