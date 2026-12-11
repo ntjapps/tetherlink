@@ -34,6 +34,7 @@ pub struct Engine {
     params: Params,
     pool: Pool,
     filter: ClientFilter,
+    observer: Option<Box<dyn Fn(&[Lease])>>,
 }
 
 impl Engine {
@@ -42,7 +43,15 @@ impl Engine {
             params,
             pool,
             filter,
+            observer: None,
         }
+    }
+
+    /// Call `observer` with the leases now and with the new set whenever they
+    /// change (the same moments `changed_leases` hands them out).
+    pub fn observe_leases(&mut self, observer: impl Fn(&[Lease]) + 'static) {
+        observer(self.pool.leases());
+        self.observer = Some(Box::new(observer));
     }
 
     /// True if `ip` is held by an active lease of a client that is allowed.
@@ -56,6 +65,9 @@ impl Engine {
     pub fn changed_leases(&mut self, now: u64) -> Option<&[Lease]> {
         self.pool.purge(now);
         if self.pool.take_dirty() {
+            if let Some(observer) = &self.observer {
+                observer(self.pool.leases());
+            }
             Some(self.pool.leases())
         } else {
             None

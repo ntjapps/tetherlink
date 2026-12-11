@@ -1,6 +1,10 @@
 //! `tetherlink start`: bring up the hotspot, give its adapter the gateway
 //! address and relay its clients' traffic until Ctrl+C.
 //!
+//! The same engine runs behind the GUI: `run_until` takes any future as the
+//! stop request instead of the console signals, and reports its progress to a
+//! `StatusHandle`.
+//!
 //! The work is split into sessions. A session is everything that depends on
 //! one running access point: the publisher, the address on its adapter and the
 //! packet capture with the relay (and, with `capture.mode = "forward"`, IP
@@ -13,6 +17,7 @@
 use std::{
     collections::HashSet,
     convert::Infallible,
+    future::Future,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,30 +35,85 @@ use crate::{
     dns::{self, Dns},
     forwarding::{self, SystemInterfaces},
     hotspot::{Hotspot, RestartPolicy},
+    instance::{self, Kind},
     netif,
     relay::{Relay, RelayConfig},
+    status::{Phase, StatusHandle},
 };
 
 /// How long to wait for the hotspot's virtual adapter to come up.
 const ADAPTER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// `tetherlink start`: run until Ctrl+C, console close, logoff or shutdown.
 pub fn run(config_path: &Path) -> Result<()> {
+    let (cfg, lease_path, runtime, _instance) = prepare(config_path)?;
+    runtime.block_on(async {
+        let mut signals = Shutdown::new()?;
+        serve(&cfg, lease_path, signals.wait(), &StatusHandle::default()).await
+    })
+}
+
+/// Run until `shutdown` completes (its output says why, for the log), with
+/// the same cleanup as `run`. Progress and the outcome, an error included, are
+/// also recorded in `status`. Blocks the calling thread.
+pub fn run_until(
+    config_path: &Path,
+    status: &StatusHandle,
+    shutdown: impl Future<Output = &'static str>,
+) -> Result<()> {
+    status.set_phase(Phase::Starting);
+    let (cfg, lease_path, runtime, _instance) = match prepare(config_path) {
+        Ok(parts) => parts,
+        Err(e) => {
+            status.set_phase(Phase::Stopped {
+                error: Some(format!("{e:#}")),
+            });
+            return Err(e);
+        }
+    };
+    runtime.block_on(serve(&cfg, lease_path, shutdown, status))
+}
+
+/// Everything that can fail before the async part: the platform, elevation,
+/// the single-run lock, the config and the runtime.
+fn prepare(
+    config_path: &Path,
+) -> Result<(Config, PathBuf, tokio::runtime::Runtime, instance::Guard)> {
     if cfg!(not(windows)) {
         bail!("tetherlink runs on Windows only");
     }
     netif::ensure_elevated()?;
+    let instance = instance::acquire(Kind::Engine)?;
     let cfg = Config::load(config_path)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    runtime.block_on(serve(&cfg, dhcp::lease_path(config_path)))
+    Ok((cfg, dhcp::lease_path(config_path), runtime, instance))
 }
 
-async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
-    // Registered first and raced against the whole startup and run, so a stop
-    // request at any point still unwinds through every cleanup guard.
-    let mut shutdown = Shutdown::new()?;
+/// `serve_inner` plus the final phase: stopped, with the error if it failed.
+async fn serve(
+    cfg: &Config,
+    lease_path: PathBuf,
+    shutdown: impl Future<Output = &'static str>,
+    status: &StatusHandle,
+) -> Result<()> {
+    let result = serve_inner(cfg, lease_path, shutdown, status).await;
+    status.set_phase(Phase::Stopped {
+        error: result.as_ref().err().map(|e| format!("{e:#}")),
+    });
+    result
+}
+
+async fn serve_inner(
+    cfg: &Config,
+    lease_path: PathBuf,
+    shutdown: impl Future<Output = &'static str>,
+    status: &StatusHandle,
+) -> Result<()> {
+    // `shutdown` is raced against the whole startup and run, so a stop request
+    // at any point still unwinds through every cleanup guard.
 
     // A run that was killed in forward mode may have left forwarding enabled.
     if let Err(e) = forwarding::recover(&SystemInterfaces, &forwarding::marker_path(&lease_path)) {
@@ -61,7 +121,10 @@ async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
     }
 
     let subnet = cfg.network.subnet()?;
+    status.begin(&cfg.hotspot.ssid, subnet.gateway());
     let mut engine = build_engine(cfg, subnet, &lease_path)?;
+    let lease_status = status.clone();
+    engine.observe_leases(move |leases| lease_status.set_leases(leases));
 
     match cfg.dhcp.mode {
         DhcpMode::Tetherlink => {
@@ -83,12 +146,19 @@ async fn serve(cfg: &Config, lease_path: PathBuf) -> Result<()> {
         }
     }
 
+    let stop_requested = async {
+        let reason = shutdown.await;
+        // Still inside the race, so before the cleanup below starts.
+        status.set_phase(Phase::Stopping);
+        reason
+    };
     let outcome = tokio::select! {
-        result = supervise(cfg, subnet, &mut engine, &lease_path) => result,
-        reason = shutdown.wait() => {
+        biased;
+        reason = stop_requested => {
             info!("{reason} received, shutting down");
             Ok(())
         }
+        result = supervise(cfg, subnet, &mut engine, &lease_path, status) => result,
     };
     // Anything a failed save left behind.
     dhcp::save_if_changed(&mut engine, &lease_path, dhcp::now_secs());
@@ -124,13 +194,14 @@ async fn supervise(
     subnet: Subnet,
     engine: &mut Engine,
     lease_path: &Path,
+    status: &StatusHandle,
 ) -> Result<()> {
     let mut policy = RestartPolicy::new();
     let mut ever_up = false;
     loop {
         let began = Instant::now();
         let mut up = false;
-        let error = match session(cfg, subnet, engine, lease_path, &mut up).await {
+        let error = match session(cfg, subnet, engine, lease_path, status, &mut up).await {
             Err(error) => error,
             Ok(never) => match never {},
         };
@@ -150,6 +221,10 @@ async fn supervise(
             attempt = policy.attempts(),
             "rebuilding the hotspot in {delay:?}"
         );
+        status.set_phase(Phase::Restarting {
+            attempt: policy.attempts(),
+            reason: format!("{error:#}"),
+        });
         sleep(delay).await;
     }
 }
@@ -162,6 +237,7 @@ async fn session(
     subnet: Subnet,
     engine: &mut Engine,
     lease_path: &Path,
+    status: &StatusHandle,
     up: &mut bool,
 ) -> Result<Infallible> {
     let gateway = subnet.gateway();
@@ -213,6 +289,10 @@ async fn session(
         dns,
     )?;
 
+    // Declared after the relay, so it is dropped before it: the status handle
+    // lets go of the relay's counters first.
+    let _traffic = status.attach_traffic(relay.traffic_source());
+
     // Declared after the relay, so it is dropped before it: forwarding is
     // restored first, then the capture stops. It is enabled only now that the
     // capture is running, so no forwarded packet can slip past it.
@@ -245,6 +325,7 @@ async fn session(
         DhcpMode::Windows => info!(%gateway, "relay running, press Ctrl+C to stop"),
     }
     *up = true;
+    status.set_phase(Phase::Running);
 
     tokio::select! {
         result = relay.run(engine, lease_path) => result,
@@ -316,6 +397,17 @@ impl Shutdown {
 mod tests {
     use super::*;
 
+    const CONFIG: &str = "[hotspot]\nssid = \"test-net\"\npassphrase = \"long-enough-pass\"\n";
+
+    /// A lease path in a fresh directory (nothing is read from it besides
+    /// the files the engine itself keeps there).
+    fn lease_path(name: &str) -> PathBuf {
+        let unique = format!("tetherlink-start-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        dhcp::lease_path(&dir.join("tetherlink.toml"))
+    }
+
     fn adapter(luid: u64, addrs: &[[u8; 4]]) -> netif::AdapterInfo {
         netif::AdapterInfo {
             if_index: luid as u32,
@@ -338,5 +430,49 @@ mod tests {
         assert!(own.contains(&Ipv4Addr::new(192, 168, 1, 50)));
         assert!(own.contains(&Ipv4Addr::new(127, 0, 0, 1)));
         assert!(!own.contains(&Ipv4Addr::new(192, 168, 137, 1)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_request_ends_the_run_cleanly() {
+        let cfg = Config::parse(CONFIG).unwrap();
+        let status = StatusHandle::default();
+        let stop = async { "test stop" };
+        let result = serve(&cfg, lease_path("stop"), stop, &status).await;
+        result.unwrap();
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped { error: None });
+        assert_eq!(snapshot.ssid, "test-net");
+        assert_eq!(snapshot.gateway, Some(Ipv4Addr::new(192, 168, 137, 1)));
+    }
+
+    /// Off Windows the hotspot cannot start, which is what the first session
+    /// failing looks like: the run ends with the error, in the status too.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_first_session_ends_the_run_with_its_error() {
+        let cfg = Config::parse(CONFIG).unwrap();
+        let status = StatusHandle::default();
+        let never = std::future::pending::<&'static str>();
+        let result = serve(&cfg, lease_path("fail"), never, &status).await;
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("Windows only"));
+        let phase = status.phase();
+        assert!(!phase.is_active(), "{phase:?}");
+        assert!(phase.detail().is_some_and(|d| d.contains("Windows only")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_stop_request_can_be_a_cancellation_token() {
+        let cfg = Config::parse(CONFIG).unwrap();
+        let status = StatusHandle::default();
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let stop = async move {
+            token.cancelled().await;
+            "token"
+        };
+        let result = serve(&cfg, lease_path("token"), stop, &status).await;
+        result.unwrap();
+        assert!(!status.phase().is_active());
     }
 }

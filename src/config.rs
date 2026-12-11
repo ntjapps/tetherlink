@@ -1,9 +1,22 @@
-use std::{net::Ipv4Addr, path::Path};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 use crate::mac::Mac;
+
+/// Config file name used when no path is given.
+pub const DEFAULT_FILE: &str = "tetherlink.toml";
+
+/// The config file that belongs to an executable: `tetherlink.toml` in the
+/// same folder (not the working directory, which is arbitrary for an elevated
+/// program).
+pub fn default_path(exe: &Path) -> PathBuf {
+    exe.with_file_name(DEFAULT_FILE)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +125,16 @@ pub enum CaptureMode {
     /// itself forwards nothing.
     #[default]
     Forward,
+}
+
+impl CaptureMode {
+    /// The value written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Local => "local",
+            CaptureMode::Forward => "forward",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -240,8 +263,17 @@ fn is_wpa_passphrase_byte(byte: u8) -> bool {
 /// so it is never used; messages about a line that mentions the passphrase
 /// are replaced too, as type errors quote the value they rejected.
 fn describe_parse_error(text: &str, error: &toml::de::Error) -> String {
-    let Some(span) = error.span() else {
-        return error.message().to_owned();
+    describe_error_at(text, error.span(), error.message())
+}
+
+/// `describe_parse_error` for any TOML parser's span and message.
+pub(crate) fn describe_error_at(
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    message: &str,
+) -> String {
+    let Some(span) = span else {
+        return message.to_owned();
     };
     let before = text.get(..span.start).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
@@ -250,7 +282,7 @@ fn describe_parse_error(text: &str, error: &toml::de::Error) -> String {
     let message = if source_line.to_lowercase().contains("passphrase") {
         "invalid passphrase entry (value not shown)"
     } else {
-        error.message()
+        message
     };
     format!("{message} (line {line}, column {column})")
 }
@@ -321,6 +353,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_sits_next_to_the_executable() {
+        assert_eq!(
+            default_path(Path::new("/opt/tetherlink/tetherlink.exe")),
+            Path::new("/opt/tetherlink/tetherlink.toml")
+        );
+        assert_eq!(
+            default_path(Path::new("tetherlink.exe")),
+            Path::new("tetherlink.toml")
+        );
+    }
 
     #[test]
     fn example_config_parses() {
