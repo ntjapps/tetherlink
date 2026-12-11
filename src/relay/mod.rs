@@ -250,9 +250,7 @@ impl Relay {
             // The PC's own hotspot address is in the subnet too: in forward
             // mode its packets can reach the forward layer (and are dropped),
             // but they are not a client's and prove nothing about the capture.
-            if action != Action::Dhcp
-                && shared.rules.subnet.contains(src)
-                && src != shared.gateway
+            if action != Action::Dhcp && shared.rules.subnet.contains(src) && src != shared.gateway
             {
                 if shared.clients.record_up(src, packet.len()) {
                     info!(
