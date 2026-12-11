@@ -29,7 +29,7 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
 use crate::{
-    config::{CaptureMode, Config, DhcpMode, Subnet},
+    config::{CaptureMode, Config, DhcpMode, HotspotMethod, Subnet},
     dhcp::{self, ClientFilter, Engine, Params, Pool},
     divert,
     dns::{self, Dns},
@@ -148,6 +148,13 @@ async fn serve_inner(
     let lease_status = status.clone();
     engine.observe_leases(move |leases| lease_status.set_leases(leases));
 
+    if cfg.hotspot.method == HotspotMethod::MobileHotspot {
+        info!(
+            "hotspot.method is \"mobile-hotspot\": Windows' Internet Connection Sharing is \
+             switched on for the hotspot by Mobile Hotspot; tetherlink captures the clients' \
+             packets first and relays them itself"
+        );
+    }
     match cfg.dhcp.mode {
         DhcpMode::Tetherlink => {
             if netif::ics_service_running() {
@@ -264,14 +271,17 @@ async fn session(
 ) -> Result<Infallible> {
     let gateway = subnet.gateway();
     let adapters_before = netif::list_adapters()?;
-    let mut hotspot = Hotspot::start(
-        &cfg.hotspot.ssid,
-        &cfg.hotspot.passphrase,
-        cfg.hotspot.wifi_direct_connections,
-    )
-    .await?;
+    let mut hotspot = Hotspot::start(&cfg.hotspot).await?;
 
-    let adapter = netif::wait_for_hotspot_adapter(&adapters_before, ADAPTER_TIMEOUT).await?;
+    // Mobile Hotspot gives its adapter 192.168.137.1 itself (and may reuse an
+    // adapter from an earlier run): look for the adapter that holds the
+    // gateway. A Wi-Fi Direct hotspot's adapter has no address yet.
+    let expected = match cfg.hotspot.method {
+        HotspotMethod::MobileHotspot => Some(gateway),
+        HotspotMethod::WifiDirect => None,
+    };
+    let waiting = netif::wait_for_hotspot_adapter(&adapters_before, expected, ADAPTER_TIMEOUT);
+    let adapter = waiting.await?;
     let luid = format!("{:#x}", adapter.luid);
     info!(
         if_index = adapter.if_index,

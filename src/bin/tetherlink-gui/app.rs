@@ -14,7 +14,7 @@ use std::{
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText};
 use tetherlink::{
-    config::CaptureMode,
+    config::{CaptureMode, HotspotMethod},
     controller::Controller,
     logbuf::LogBuffer,
     settings::Settings,
@@ -322,6 +322,10 @@ impl App {
             ui.add(passphrase.desired_width(240.0));
             ui.end_row();
 
+            ui.label("Hotspot method");
+            method_picker(ui, &mut self.form.method);
+            ui.end_row();
+
             ui.label("Capture mode");
             capture_picker(ui, &mut self.form.capture);
             ui.end_row();
@@ -471,6 +475,23 @@ fn capture_label(mode: CaptureMode) -> &'static str {
         CaptureMode::Forward => "forward (default)",
         CaptureMode::Local => "local (no system setting changed)",
     }
+}
+
+fn method_label(method: HotspotMethod) -> &'static str {
+    match method {
+        HotspotMethod::MobileHotspot => "Mobile Hotspot (default)",
+        HotspotMethod::WifiDirect => "Wi-Fi Direct",
+    }
+}
+
+fn method_picker(ui: &mut egui::Ui, method: &mut HotspotMethod) {
+    egui::ComboBox::from_id_salt("method")
+        .selected_text(method_label(*method))
+        .show_ui(ui, |ui| {
+            for choice in [HotspotMethod::MobileHotspot, HotspotMethod::WifiDirect] {
+                ui.selectable_value(method, choice, method_label(choice));
+            }
+        });
 }
 
 fn capture_picker(ui: &mut egui::Ui, capture: &mut CaptureMode) {
