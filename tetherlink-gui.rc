@@ -1,0 +1,4 @@
+// Resources of tetherlink-gui.exe only (build.rs links them to that binary).
+// 1 = the program icon; 24 = RT_MANIFEST (administrator rights at launch).
+1 ICON "assets/tetherlink.ico"
+1 24 "assets/tetherlink-gui.manifest"

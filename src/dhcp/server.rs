@@ -21,6 +21,9 @@ use crate::mac::Mac;
 const MIN_PACKET_LEN: usize = 300;
 const MAX_HOSTNAME_LEN: usize = 63;
 
+/// Told about the lease book whenever it changes.
+type LeaseObserver = Box<dyn Fn(&[Lease])>;
+
 /// Addressing handed to clients.
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
@@ -34,6 +37,7 @@ pub struct Engine {
     params: Params,
     pool: Pool,
     filter: ClientFilter,
+    observer: Option<LeaseObserver>,
 }
 
 impl Engine {
@@ -42,7 +46,15 @@ impl Engine {
             params,
             pool,
             filter,
+            observer: None,
         }
+    }
+
+    /// Call `observer` with the leases now and with the new set whenever they
+    /// change (the same moments `changed_leases` hands them out).
+    pub fn observe_leases(&mut self, observer: impl Fn(&[Lease]) + 'static) {
+        observer(self.pool.leases());
+        self.observer = Some(Box::new(observer));
     }
 
     /// True if `ip` is held by an active lease of a client that is allowed.
@@ -56,6 +68,9 @@ impl Engine {
     pub fn changed_leases(&mut self, now: u64) -> Option<&[Lease]> {
         self.pool.purge(now);
         if self.pool.take_dirty() {
+            if let Some(observer) = &self.observer {
+                observer(self.pool.leases());
+            }
             Some(self.pool.leases())
         } else {
             None

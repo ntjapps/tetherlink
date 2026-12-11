@@ -1,28 +1,11 @@
-//! tetherlink: host a Wi-Fi hotspot on Windows and share the PC's own
-//! connection through a user-space network stack.
-//!
-//! Stages 1 and 2: the hotspot, DHCP, and the relay that gives its clients
-//! internet access (packet capture, DNS, TCP/UDP/ICMP). The rest of the CLI
-//! follows in later stages (see README).
+//! tetherlink command line. The work is done in the library crate; the GUI is
+//! the `tetherlink-gui` binary.
 
-mod clients;
-mod config;
-mod dhcp;
-mod divert;
-mod dns;
-mod forwarding;
-mod hotspot;
-mod mac;
-mod netif;
-mod packet;
-mod ping;
-mod relay;
-mod start;
-
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use tetherlink::{clients, config, start};
 
 #[derive(Parser)]
 #[command(name = "tetherlink", version, about)]
@@ -53,9 +36,6 @@ enum Command {
     CheckConfig,
 }
 
-/// Config file name used when `--config` is not given.
-const DEFAULT_CONFIG: &str = "tetherlink.toml";
-
 /// The config file: `--config`, else `tetherlink.toml` next to the executable
 /// (not the working directory, which is arbitrary for an elevated terminal).
 fn config_path(arg: Option<PathBuf>) -> Result<PathBuf> {
@@ -63,13 +43,9 @@ fn config_path(arg: Option<PathBuf>) -> Result<PathBuf> {
         Some(path) => Ok(path),
         None => {
             let exe = std::env::current_exe().context("locating the tetherlink executable")?;
-            Ok(default_config_path(&exe))
+            Ok(config::default_path(&exe))
         }
     }
-}
-
-fn default_config_path(exe: &Path) -> PathBuf {
-    exe.with_file_name(DEFAULT_CONFIG)
 }
 
 fn main() -> Result<()> {
@@ -97,19 +73,9 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
 
-    #[test]
-    fn default_config_sits_next_to_the_executable() {
-        assert_eq!(
-            default_config_path(Path::new("/opt/tetherlink/tetherlink.exe")),
-            Path::new("/opt/tetherlink/tetherlink.toml")
-        );
-        assert_eq!(
-            default_config_path(Path::new("tetherlink.exe")),
-            Path::new("tetherlink.toml")
-        );
-    }
+    use super::*;
 
     #[test]
     fn explicit_config_wins() {
