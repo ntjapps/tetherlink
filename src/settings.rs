@@ -10,7 +10,7 @@
 use std::{
     fs,
     io::{ErrorKind, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -20,6 +20,12 @@ use crate::config::{describe_error_at, CaptureMode, Config};
 
 /// A new config file starts from the documented example.
 const TEMPLATE: &str = include_str!("../config.example.toml");
+
+/// Length of the passphrase generated for a new config file.
+const GENERATED_PASSPHRASE_LEN: usize = 16;
+
+/// Without the look-alikes (`0 O 1 l I`), for a passphrase typed on a phone.
+const PASSPHRASE_ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -40,21 +46,31 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Default for Settings {
-    /// What the example config says.
+    /// What the example config says, except for the passphrase: the example's
+    /// is refused, so there is none.
     fn default() -> Self {
         let template = parse_document(TEMPLATE).expect("the example config is valid TOML");
-        Self::from_document(&template)
+        Self {
+            passphrase: String::new(),
+            ..Self::from_document(&template)
+        }
     }
 }
 
 impl Settings {
-    /// Read the settings from the config file. A missing file gives the
-    /// defaults; keys that are absent fall back to them too, so a file that
-    /// does not validate yet can still be opened and fixed.
+    /// Read the settings from the config file. Keys that are absent fall back
+    /// to the defaults (an empty passphrase), so a file that does not validate
+    /// yet can still be opened and fixed. A missing file gives the defaults
+    /// with a freshly generated passphrase, which is only kept once saved.
     pub fn load(path: &Path) -> Result<Self> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    passphrase: random_passphrase()?,
+                    ..Self::default()
+                });
+            }
             Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
         };
         let doc = parse_document(&text)?;
@@ -153,17 +169,68 @@ fn set_string(doc: &mut DocumentMut, section: &str, key: &str, new: &str) -> Res
     Ok(())
 }
 
-/// Write via a temporary file so a crash never leaves a truncated config.
+/// A passphrase of `GENERATED_PASSPHRASE_LEN` characters from the operating
+/// system's random source.
+fn random_passphrase() -> Result<String> {
+    let mut bytes = [0u8; 64];
+    loop {
+        getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random numbers available: {e}"))?;
+        if let Some(passphrase) = passphrase_from(&bytes) {
+            return Ok(passphrase);
+        }
+    }
+}
+
+/// Pick characters from the alphabet using `random` bytes. Bytes that would
+/// favour some characters (the ones past the last full multiple of the
+/// alphabet size) are skipped; `None` if too few bytes are left.
+fn passphrase_from(random: &[u8]) -> Option<String> {
+    let alphabet = PASSPHRASE_ALPHABET;
+    let usable = 256 - 256 % alphabet.len();
+    let picked: String = random
+        .iter()
+        .filter(|&&b| usize::from(b) < usable)
+        .map(|&b| char::from(alphabet[usize::from(b) % alphabet.len()]))
+        .take(GENERATED_PASSPHRASE_LEN)
+        .collect();
+    (picked.len() == GENERATED_PASSPHRASE_LEN).then_some(picked)
+}
+
+/// Write via a temporary file so a crash never leaves a truncated config. The
+/// temporary file is new (never an existing file or link that happens to have
+/// its name) and is removed again if anything goes wrong.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let write = || -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    };
-    write().with_context(|| format!("writing {}", path.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    let writing = || format!("writing {}", path.display());
+    let (tmp, mut file) = create_temp(path).with_context(writing)?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(writing)
+        .and_then(|()| {
+            // Closed before it is renamed.
+            drop(file);
+            fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A new file next to `path`, named after it with a random suffix.
+fn create_temp(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    for _ in 0..8 {
+        let suffix = getrandom::u32().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{suffix:08x}.tmp"));
+        let tmp = PathBuf::from(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(test)]
@@ -171,6 +238,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::config::EXAMPLE_PASSPHRASE;
 
     struct TempDir(PathBuf);
 
@@ -185,6 +253,16 @@ mod tests {
         fn file(&self) -> PathBuf {
             self.0.join("tetherlink.toml")
         }
+    }
+
+    /// The names of the files in the directory, sorted.
+    fn leftovers(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     impl Drop for TempDir {
@@ -219,18 +297,82 @@ block = ["aa:bb:cc:dd:ee:ff"]
 "#;
 
     #[test]
-    fn defaults_come_from_the_example_config() {
+    fn defaults_come_from_the_example_config_but_have_no_passphrase() {
         let defaults = Settings::default();
         assert_eq!(defaults.ssid, "tetherlink");
-        assert_eq!(defaults.passphrase, "change-me-please");
+        assert_eq!(defaults.passphrase, "");
         assert_eq!(defaults.capture, CaptureMode::Forward);
-        defaults.validate().unwrap();
+        assert!(defaults.validate().is_err());
+        let own = Settings {
+            passphrase: "my-own-passphrase".into(),
+            ..defaults
+        };
+        own.validate().unwrap();
     }
 
     #[test]
-    fn a_missing_file_loads_the_defaults() {
+    fn a_missing_file_loads_the_defaults_with_a_new_passphrase() {
         let dir = TempDir::new("missing");
-        assert_eq!(Settings::load(&dir.file()).unwrap(), Settings::default());
+        let loaded = Settings::load(&dir.file()).unwrap();
+        assert_eq!(loaded.ssid, Settings::default().ssid);
+        assert_eq!(loaded.capture, Settings::default().capture);
+        assert_eq!(loaded.passphrase.len(), GENERATED_PASSPHRASE_LEN);
+        loaded.validate().unwrap();
+        let again = Settings::load(&dir.file()).unwrap();
+        assert_ne!(again.passphrase, loaded.passphrase);
+        // Nothing is written until it is saved, and then it sticks.
+        assert!(!dir.file().exists());
+        loaded.save(&dir.file()).unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap(), loaded);
+        Config::load(&dir.file()).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_a_passphrase_loads_with_none() {
+        let dir = TempDir::new("no-passphrase");
+        fs::write(dir.file(), "[hotspot]\nssid = \"mine\"\n").unwrap();
+        let loaded = Settings::load(&dir.file()).unwrap();
+        assert_eq!(loaded.ssid, "mine");
+        assert_eq!(loaded.passphrase, "");
+        assert!(loaded.validate().is_err());
+    }
+
+    #[test]
+    fn the_example_passphrase_is_refused_on_save() {
+        let dir = TempDir::new("example-pass");
+        fs::write(dir.file(), CONFIG).unwrap();
+        let example = settings("ok", EXAMPLE_PASSPHRASE, CaptureMode::Forward);
+        let message = format!("{:#}", example.save(&dir.file()).unwrap_err());
+        assert!(message.contains("example"), "{message}");
+        assert!(example.validate().is_err());
+        assert_eq!(fs::read_to_string(dir.file()).unwrap(), CONFIG);
+    }
+
+    #[test]
+    fn generated_passphrases_use_the_alphabet_and_are_valid() {
+        for _ in 0..20 {
+            let passphrase = random_passphrase().unwrap();
+            assert_eq!(passphrase.len(), 16);
+            assert!(passphrase.bytes().all(|b| PASSPHRASE_ALPHABET.contains(&b)));
+            settings("x", &passphrase, CaptureMode::Forward)
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn passphrase_from_skips_biased_bytes_and_needs_enough_input() {
+        let usable = 256 - 256 % PASSPHRASE_ALPHABET.len();
+        assert_eq!(usable, 224);
+        // 224..=255 would favour the first characters and are skipped.
+        let mut bytes = vec![255u8, 224, 225];
+        bytes.extend(0..16);
+        let picked = passphrase_from(&bytes).unwrap();
+        assert_eq!(picked, "abcdefghijkmnpqr");
+        assert_eq!(passphrase_from(&bytes[..10]), None);
+        // The index wraps around the alphabet.
+        let wrapped = [PASSPHRASE_ALPHABET.len() as u8; 16];
+        assert_eq!(passphrase_from(&wrapped).unwrap(), "a".repeat(16));
     }
 
     #[test]
@@ -271,7 +413,7 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(cfg.capture.mode, CaptureMode::Local);
         assert_eq!(cfg.network.lease_hours, 3);
         assert_eq!(cfg.clients.block.len(), 1);
-        assert!(!dir.0.join("tetherlink.toml.tmp").exists());
+        assert_eq!(leftovers(&dir), ["tetherlink.toml"]);
     }
 
     #[test]
@@ -310,6 +452,7 @@ block = ["aa:bb:cc:dd:ee:ff"]
             ("ok", "short"),
             ("ok", &"p".repeat(64)),
             ("ok", "non-ascii-pässword"),
+            ("ok", "change-me-please"),
         ] {
             let err = settings(ssid, pass, CaptureMode::Forward)
                 .save(&dir.file())
@@ -321,6 +464,36 @@ block = ["aa:bb:cc:dd:ee:ff"]
         }
         let short = settings("ok", "short", CaptureMode::Forward);
         assert!(short.validate().is_err());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file_behind() {
+        let dir = TempDir::new("cleanup");
+        // A directory cannot be replaced by a file: the final rename fails.
+        let target = dir.0.join("blocked");
+        fs::create_dir(&target).unwrap();
+        let message = format!("{:#}", write_atomic(&target, "text").unwrap_err());
+        assert!(message.contains("replacing"), "{message}");
+        assert_eq!(leftovers(&dir), ["blocked"]);
+        // Nor is a missing folder a reason to leave anything.
+        let missing = dir.0.join("none").join("x.toml");
+        assert!(write_atomic(&missing, "text").is_err());
+        assert_eq!(leftovers(&dir), ["blocked"]);
+    }
+
+    #[test]
+    fn temporary_files_are_new_and_distinct() {
+        let dir = TempDir::new("temp-names");
+        let path = dir.file();
+        let (first, _a) = create_temp(&path).unwrap();
+        let (second, _b) = create_temp(&path).unwrap();
+        assert_ne!(first, second);
+        for tmp in [&first, &second] {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("tetherlink.toml."), "{name}");
+            assert!(name.ends_with(".tmp"), "{name}");
+        }
+        assert_eq!(leftovers(&dir).len(), 2);
     }
 
     #[test]

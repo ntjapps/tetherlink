@@ -122,14 +122,14 @@ impl Drop for LineWriter {
 }
 
 /// Install the process-wide subscriber for a program without a console:
-/// events at INFO and above (or what `RUST_LOG` selects) go to `buffer` and to
-/// stderr. Does nothing if a subscriber is already installed.
+/// events at INFO and above (or what `RUST_LOG` selects) go to `buffer` only,
+/// there being no console to print to. Does nothing if a subscriber is
+/// already installed.
 pub fn install(buffer: &LogBuffer) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(buffer.layer())
-        .with(tracing_subscriber::fmt::layer().with_writer(io::stderr))
         .try_init();
 }
 

@@ -21,6 +21,9 @@ use crate::mac::Mac;
 const MIN_PACKET_LEN: usize = 300;
 const MAX_HOSTNAME_LEN: usize = 63;
 
+/// Told about the lease book whenever it changes.
+type LeaseObserver = Box<dyn Fn(&[Lease])>;
+
 /// Addressing handed to clients.
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
@@ -34,7 +37,7 @@ pub struct Engine {
     params: Params,
     pool: Pool,
     filter: ClientFilter,
-    observer: Option<Box<dyn Fn(&[Lease])>>,
+    observer: Option<LeaseObserver>,
 }
 
 impl Engine {

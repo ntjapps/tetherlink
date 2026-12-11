@@ -4,7 +4,7 @@
 
 [hotspot]
 ssid = "tetherlink"
-passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters
+passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters; change it: this value is refused
 # Answer Wi-Fi Direct connection requests. Devices that join with the SSID and
 # passphrase do not need this; leave it off unless a device only connects
 # through Wi-Fi Direct. Requests that never complete can drop the other devices.

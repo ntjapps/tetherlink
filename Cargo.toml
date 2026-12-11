@@ -20,6 +20,7 @@ test = false
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dhcproto = "0.14"
+getrandom = "0.3"
 ipstack = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -62,8 +63,10 @@ windows = { version = "0.61", features = [
 # are the newest releases that build with the crate's rust-version.
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow"] }
 tray-icon = { version = "0.24", default-features = false }
+raw-window-handle = "0.6"
 
-[target.'cfg(windows)'.build-dependencies]
+# Not only for Windows hosts: the build script decides by the target.
+[build-dependencies]
 embed-resource = "3"
 
 [dev-dependencies]

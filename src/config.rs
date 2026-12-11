@@ -11,6 +11,9 @@ use crate::mac::Mac;
 /// Config file name used when no path is given.
 pub const DEFAULT_FILE: &str = "tetherlink.toml";
 
+/// The passphrase in `config.example.toml`: public, so never accepted.
+pub const EXAMPLE_PASSPHRASE: &str = "change-me-please";
+
 /// The config file that belongs to an executable: `tetherlink.toml` in the
 /// same folder (not the working directory, which is arbitrary for an elevated
 /// program).
@@ -311,6 +314,9 @@ impl Config {
         {
             bail!("hotspot.passphrase must be 8-63 printable ASCII characters (WPA2)");
         }
+        if passphrase == EXAMPLE_PASSPHRASE {
+            bail!("hotspot.passphrase is still the example value: choose your own passphrase");
+        }
         self.validate_network()?;
         if !(1..=86_400).contains(&self.udp.idle_timeout_secs) {
             bail!("udp.idle_timeout_secs must be between 1 and 86400");
@@ -354,6 +360,11 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The example config with a passphrase of one's own, as a user edits it.
+    fn example_with_own_passphrase() -> String {
+        include_str!("../config.example.toml").replace(EXAMPLE_PASSPHRASE, "my-own-passphrase")
+    }
+
     #[test]
     fn default_config_sits_next_to_the_executable() {
         assert_eq!(
@@ -368,11 +379,36 @@ mod tests {
 
     #[test]
     fn example_config_parses() {
-        let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let cfg = Config::parse(&example_with_own_passphrase()).unwrap();
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
         assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
         assert_eq!(cfg.capture.mode, CaptureMode::Forward);
+    }
+
+    #[test]
+    fn the_example_passphrase_is_refused() {
+        let err = Config::parse(include_str!("../config.example.toml")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("hotspot.passphrase"), "{message}");
+        assert!(message.contains("example"), "{message}");
+        assert!(message.contains("choose your own"), "{message}");
+        let text = "[hotspot]\nssid = \"x\"\npassphrase = \"change-me-please\"\n";
+        assert!(Config::parse(text).is_err());
+        // Only that exact value: a passphrase that merely contains it is fine.
+        let text = "[hotspot]\nssid = \"x\"\npassphrase = \"change-me-please2\"\n";
+        Config::parse(text).unwrap();
+    }
+
+    #[test]
+    fn loading_the_example_file_tells_the_user_to_change_the_passphrase() {
+        let name = format!("tetherlink-example-{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, include_str!("../config.example.toml")).unwrap();
+        let result = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("choose your own passphrase"), "{message}");
     }
 
     #[test]
@@ -609,7 +645,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_passphrase() {
-        let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let cfg = Config::parse(&example_with_own_passphrase()).unwrap();
         let shown = format!("{cfg:#?}");
         assert!(!shown.contains(&cfg.hotspot.passphrase));
         assert!(shown.contains("<hidden>"));

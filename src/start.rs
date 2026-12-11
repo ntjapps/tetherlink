@@ -47,31 +47,44 @@ const ADAPTER_TIMEOUT: Duration = Duration::from_secs(15);
 /// `tetherlink start`: run until Ctrl+C, console close, logoff or shutdown.
 pub fn run(config_path: &Path) -> Result<()> {
     let (cfg, lease_path, runtime, _instance) = prepare(config_path)?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let mut signals = Shutdown::new()?;
         serve(&cfg, lease_path, signals.wait(), &StatusHandle::default()).await
-    })
+    });
+    // The binding above would drop the lock first; it must go last.
+    drop(runtime);
+    result
 }
 
 /// Run until `shutdown` completes (its output says why, for the log), with
 /// the same cleanup as `run`. Progress and the outcome, an error included, are
-/// also recorded in `status`. Blocks the calling thread.
+/// also recorded in `status`; the final `Stopped` is set only once the runtime
+/// and the single-run lock are gone, so a new run can follow at once. Blocks
+/// the calling thread.
 pub fn run_until(
     config_path: &Path,
     status: &StatusHandle,
     shutdown: impl Future<Output = &'static str>,
 ) -> Result<()> {
     status.set_phase(Phase::Starting);
-    let (cfg, lease_path, runtime, _instance) = match prepare(config_path) {
-        Ok(parts) => parts,
-        Err(e) => {
-            status.set_phase(Phase::Stopped {
-                error: Some(format!("{e:#}")),
-            });
-            return Err(e);
-        }
+    let result = {
+        let (cfg, lease_path, runtime, _instance) = match prepare(config_path) {
+            Ok(parts) => parts,
+            Err(e) => {
+                status.set_phase(Phase::Stopped {
+                    error: Some(format!("{e:#}")),
+                });
+                return Err(e);
+            }
+        };
+        let result = runtime.block_on(serve_inner(&cfg, lease_path, shutdown, status));
+        // The binding above would drop the lock first; it must go last, and
+        // before the final phase is reported.
+        drop(runtime);
+        result
     };
-    runtime.block_on(serve(&cfg, lease_path, shutdown, status))
+    finish(status, &result);
+    result
 }
 
 /// Everything that can fail before the async part: the platform, elevation,
@@ -100,10 +113,14 @@ async fn serve(
     status: &StatusHandle,
 ) -> Result<()> {
     let result = serve_inner(cfg, lease_path, shutdown, status).await;
+    finish(status, &result);
+    result
+}
+
+fn finish(status: &StatusHandle, result: &Result<()>) {
     status.set_phase(Phase::Stopped {
         error: result.as_ref().err().map(|e| format!("{e:#}")),
     });
-    result
 }
 
 async fn serve_inner(
@@ -273,8 +290,9 @@ async fn session(
         servers = %dns.servers().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
         "DNS servers clients' queries are forwarded to"
     );
-    // Declared last, so it is dropped first; it stops the capture before
-    // anything else is torn down.
+    // Declared after the address and the access point, so it is dropped before
+    // them: the capture stops first. The traffic handle and forwarding below
+    // are declared after it and so are dropped even earlier.
     let mut relay = Relay::new(
         wire,
         Some(capture),

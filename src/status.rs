@@ -8,7 +8,7 @@
 //! stored here.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -17,6 +17,10 @@ use crate::dhcp::{self, Lease};
 
 /// Byte counts as shown in the devices table, e.g. `1.5 MB`.
 pub use crate::relay::human_bytes;
+
+/// A client counts as connected while its byte counters moved within this many
+/// seconds (or it was given a lease during the run, see `Totals`).
+const ACTIVE_WITHIN_SECS: u64 = 60;
 
 /// Where the engine is in its life.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +103,8 @@ pub struct ClientRow {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
+    /// Devices in use: with traffic in the last minute, or holding a lease
+    /// that was granted or renewed during this run and has not expired.
     pub clients: usize,
     pub up_bytes: u64,
     pub down_bytes: u64,
@@ -138,7 +144,19 @@ struct State {
     ssid: String,
     gateway: Option<Ipv4Addr>,
     leases: Vec<Lease>,
+    /// False until the lease book has been reported once in this run: that
+    /// first report is what an earlier run left behind.
+    leases_known: bool,
+    /// Clients given or renewed a lease during this run.
+    leased: BTreeSet<Ipv4Addr>,
+    activity: BTreeMap<Ipv4Addr, Activity>,
     traffic: Option<Arc<dyn TrafficSource>>,
+}
+
+/// When a client's byte counters last moved.
+struct Activity {
+    bytes: u64,
+    at: u64,
 }
 
 /// Shared status of one engine. Cloning shares it.
@@ -156,8 +174,14 @@ impl StatusHandle {
         self.lock().phase.clone()
     }
 
+    /// Move to `phase`. A stop in progress is only ever left for `Stopped`:
+    /// the engine's own progress reports must not undo it.
     pub fn set_phase(&self, phase: Phase) {
-        self.lock().phase = phase;
+        let mut state = self.lock();
+        let stopping = state.phase == Phase::Stopping;
+        if !stopping || matches!(phase, Phase::Stopped { .. }) {
+            state.phase = phase;
+        }
     }
 
     /// Show `Stopping` unless the engine has stopped already.
@@ -169,18 +193,33 @@ impl StatusHandle {
     }
 
     /// A run begins: remember what it is called, forget the previous one.
+    /// A stop requested meanwhile stays requested.
     pub(crate) fn begin(&self, ssid: &str, gateway: Ipv4Addr) {
-        let mut state = self.lock();
-        state.phase = Phase::Starting;
+        let state = &mut *self.lock();
+        if state.phase != Phase::Stopping {
+            state.phase = Phase::Starting;
+        }
         state.ssid = ssid.to_owned();
         state.gateway = Some(gateway);
         state.leases.clear();
+        state.leases_known = false;
+        state.leased.clear();
+        state.activity.clear();
         state.traffic = None;
     }
 
     /// The lease book changed (called with every change).
     pub(crate) fn set_leases(&self, leases: &[Lease]) {
-        self.lock().leases = leases.to_vec();
+        let state = &mut *self.lock();
+        if state.leases_known {
+            for lease in leases {
+                if !state.leases.contains(lease) {
+                    state.leased.insert(lease.ip);
+                }
+            }
+        }
+        state.leases_known = true;
+        state.leases = leases.to_vec();
     }
 
     /// Make the relay's counters readable until the guard is dropped, which
@@ -195,7 +234,7 @@ impl StatusHandle {
     }
 
     fn snapshot_at(&self, now: u64) -> Snapshot {
-        let state = self.lock();
+        let state = &mut *self.lock();
         let mut snapshot = Snapshot {
             phase: state.phase.clone(),
             ssid: state.ssid.clone(),
@@ -209,9 +248,27 @@ impl StatusHandle {
             Some(source) => source.traffic(),
             None => Vec::new(),
         };
+        for t in &traffic {
+            let bytes = t.up_bytes.saturating_add(t.down_bytes);
+            let seen = state
+                .activity
+                .entry(t.ip)
+                .or_insert(Activity { bytes, at: now });
+            if seen.bytes != bytes {
+                *seen = Activity { bytes, at: now };
+            }
+        }
         let clients = rows(&traffic, &state.leases, now);
+        let in_use = |row: &ClientRow| {
+            let moved = state
+                .activity
+                .get(&row.ip)
+                .is_some_and(|a| now.saturating_sub(a.at) < ACTIVE_WITHIN_SECS);
+            // A row has a MAC only while its lease is active.
+            moved || (row.mac.is_some() && state.leased.contains(&row.ip))
+        };
         snapshot.totals = Totals {
-            clients: clients.len(),
+            clients: clients.iter().filter(|c| in_use(c)).count(),
             up_bytes: clients.iter().map(|c| c.up_bytes).sum(),
             down_bytes: clients.iter().map(|c| c.down_bytes).sum(),
             active_flows: clients.iter().map(|c| c.active_flows as u64).sum(),
@@ -301,6 +358,25 @@ mod tests {
         }
     }
 
+    /// A traffic source the test can change.
+    struct Mutable(Mutex<Vec<Traffic>>);
+
+    impl Mutable {
+        fn new(traffic: Vec<Traffic>) -> Self {
+            Self(Mutex::new(traffic))
+        }
+
+        fn set(&self, traffic: Vec<Traffic>) {
+            *self.0.lock().unwrap() = traffic;
+        }
+    }
+
+    impl TrafficSource for Mutable {
+        fn traffic(&self) -> Vec<Traffic> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
     fn running(status: &StatusHandle, source: Vec<Traffic>) -> TrafficGuard {
         status.begin("net", ip(1));
         status.set_phase(Phase::Running);
@@ -353,14 +429,66 @@ mod tests {
         assert_eq!(idle.active_flows, 0);
         assert_eq!(idle.hostname.as_deref(), Some("idle-phone"));
         assert_eq!(snapshot.clients[2].mac, None);
+        // The idle phone's lease dates from before this run: it is listed, but
+        // not counted as connected.
         let expected = Totals {
-            clients: 3,
+            clients: 2,
             up_bytes: 101,
             down_bytes: 2002,
             active_flows: 3,
         };
         assert_eq!(snapshot.totals, expected);
-        assert_eq!(snapshot.tooltip(), "tetherlink: running, 3 devices");
+        assert_eq!(snapshot.tooltip(), "tetherlink: running, 2 devices");
+    }
+
+    fn connected(status: &StatusHandle, now: u64) -> usize {
+        status.snapshot_at(now).totals.clients
+    }
+
+    #[test]
+    fn a_client_is_connected_while_its_traffic_moves() {
+        let status = StatusHandle::default();
+        status.begin("net", ip(1));
+        status.set_phase(Phase::Running);
+        let source = Arc::new(Mutable::new(vec![traffic(20, 10, 10, 1)]));
+        let _guard = status.attach_traffic(source.clone());
+        assert_eq!(connected(&status, NOW), 1);
+        // Counters standing still for a minute: no longer connected.
+        assert_eq!(connected(&status, NOW + ACTIVE_WITHIN_SECS - 1), 1);
+        assert_eq!(connected(&status, NOW + ACTIVE_WITHIN_SECS), 0);
+        // But it is still listed, and counted again once bytes move.
+        assert_eq!(status.snapshot_at(NOW + 100).clients.len(), 1);
+        source.set(vec![traffic(20, 11, 10, 1)]);
+        assert_eq!(connected(&status, NOW + 100), 1);
+    }
+
+    #[test]
+    fn a_lease_granted_in_this_run_counts_until_it_expires() {
+        let status = StatusHandle::default();
+        let _guard = running(&status, Vec::new());
+        // What the previous run left: listed, not connected.
+        status.set_leases(&[lease(10, None, NOW + 600)]);
+        assert_eq!(connected(&status, NOW), 0);
+        // A new client and a renewal of the old one.
+        let renewed = lease(10, None, NOW + 1200);
+        status.set_leases(&[renewed, lease(11, Some("phone"), NOW + 900)]);
+        assert_eq!(connected(&status, NOW + 500), 2);
+        // The renewed one has run out; the other stays.
+        assert_eq!(connected(&status, NOW + 1200), 0);
+        assert_eq!(connected(&status, NOW + 899), 2);
+    }
+
+    #[test]
+    fn begin_forgets_who_was_connected() {
+        let status = StatusHandle::default();
+        let guard = running(&status, vec![traffic(20, 1, 1, 0)]);
+        status.set_leases(&[]);
+        status.set_leases(&[lease(11, None, NOW + 60)]);
+        assert_eq!(connected(&status, NOW), 2);
+        drop(guard);
+        let _guard = running(&status, Vec::new());
+        status.set_leases(&[lease(11, None, NOW + 60)]);
+        assert_eq!(connected(&status, NOW), 0);
     }
 
     #[test]
@@ -421,6 +549,40 @@ mod tests {
         status.set_phase(Phase::Running);
         status.mark_stopping();
         assert_eq!(status.phase(), Phase::Stopping);
+    }
+
+    #[test]
+    fn a_stop_in_progress_is_only_left_for_stopped() {
+        let status = StatusHandle::default();
+        status.set_phase(Phase::Running);
+        status.mark_stopping();
+        status.set_phase(Phase::Running);
+        assert_eq!(status.phase(), Phase::Stopping);
+        status.set_phase(Phase::Restarting {
+            attempt: 1,
+            reason: "late".into(),
+        });
+        assert_eq!(status.phase(), Phase::Stopping);
+        status.set_phase(Phase::Starting);
+        assert_eq!(status.phase(), Phase::Stopping);
+        let stopped = Phase::Stopped {
+            error: Some("boom".into()),
+        };
+        status.set_phase(stopped.clone());
+        assert_eq!(status.phase(), stopped);
+        // From there a new run can begin again.
+        status.set_phase(Phase::Starting);
+        assert_eq!(status.phase(), Phase::Starting);
+    }
+
+    #[test]
+    fn begin_does_not_undo_a_stop_that_was_asked_for() {
+        let status = StatusHandle::default();
+        status.set_phase(Phase::Starting);
+        status.mark_stopping();
+        status.begin("net", ip(1));
+        assert_eq!(status.phase(), Phase::Stopping);
+        assert_eq!(status.snapshot_at(NOW).ssid, "net");
     }
 
     #[test]
