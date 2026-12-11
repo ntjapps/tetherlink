@@ -2,7 +2,7 @@
 
 Host a Wi-Fi hotspot on a Windows PC and share the PC's own internet
 connection with connected devices, without Windows Internet Connection
-Sharing or IP forwarding.
+Sharing and without Windows forwarding any packet itself.
 
 Client traffic is handled by a user-space network stack inside tetherlink and
 re-originated as ordinary connections from the PC, so it follows the PC's
@@ -29,8 +29,10 @@ Packets that devices send on the hotspot network are captured with
 IPv4 from the hotspot subnet) and terminated in a user-space TCP/IP stack.
 Each TCP connection and UDP flow is then re-created as an ordinary socket of
 the PC, so it follows the PC's normal routing, DNS and network policy.
-Windows IP forwarding and Internet Connection Sharing's NAT are never turned
-on.
+Internet Connection Sharing's NAT is never turned on. By default
+(`capture.mode = "forward"`) IP forwarding is enabled on the hotspot
+interface only, so that Windows hands the packets for other hosts to the
+capture; tetherlink takes every one of them and Windows forwards nothing.
 
 - DHCP: requests are captured before Windows sees them and answered by
   tetherlink (see `dhcp.mode`).
@@ -118,9 +120,7 @@ across rebuilds.
 `capture.mode` in the config file decides how packets that are addressed to
 other hosts reach tetherlink:
 
-- `"local"` (default): tetherlink tries the packet capture without changing
-  any system setting.
-- `"forward"`: tetherlink temporarily enables IP forwarding on the hotspot
+- `"forward"` (default): tetherlink temporarily enables IP forwarding on the hotspot
   interface only (not on any other interface, and not the global setting) and
   captures the forwarded packets as well. All of them are taken by tetherlink
   and relayed like in `"local"` mode; Windows itself forwards nothing. The
@@ -128,9 +128,12 @@ other hosts reach tetherlink:
   is rebuilt. If tetherlink is killed without a chance to clean up, the next
   `tetherlink start` restores it first (a small `tetherlink-forwarding.json`
   next to the lease file records this while forwarding is on).
+- `"local"`: tetherlink tries the packet capture without changing any system
+  setting. On many systems Windows then hands the capture only the packets
+  addressed to the PC itself: devices get an address and DNS answers, but no
+  internet access.
 
-Start with `"local"`; if devices get an address but have no internet access
-(see Troubleshooting), try `"forward"`. The policy is the same in both modes:
+Keep `"forward"` unless no system setting may be changed at all. The policy is the same in both modes:
 which devices are relayed, and which destinations are refused (this PC,
 other devices on the hotspot). In `"forward"` mode the forwarded packets are
 selected by their source address, the hotspot subnet; a device that sends
@@ -157,8 +160,8 @@ than the PC (that is what makes the relay work); if tetherlink reports that
 clients were heard but no packet for another host was captured, Windows does
 not hand those packets to the capture driver on this system. Please open an
 issue with the log, and try `dhcp.mode = "windows"` only if the device does
-not get an address at all. Setting `capture.mode = "forward"` is the other
-thing to try.
+not get an address at all. If `capture.mode` is set to `"local"`, set it to
+`"forward"` (the default) first.
 
 ## Building
 

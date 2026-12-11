@@ -99,12 +99,12 @@ pub struct Dhcp {
 pub enum CaptureMode {
     /// Capture the packets addressed to this PC, without changing any system
     /// setting.
-    #[default]
     Local,
-    /// Also capture the packets Windows would forward, which needs IP
+    /// The default. Also capture the packets Windows would forward, which needs IP
     /// forwarding enabled on the hotspot interface (and on it only) while
     /// tetherlink runs. Every such packet is taken by tetherlink, so Windows
     /// itself forwards nothing.
+    #[default]
     Forward,
 }
 
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
         assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
-        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        assert_eq!(cfg.capture.mode, CaptureMode::Forward);
     }
 
     #[test]
@@ -332,7 +332,7 @@ mod tests {
         let cfg = Config::parse(&with_network("[capture]\nmode = \"local\"\n")).unwrap();
         assert_eq!(cfg.capture.mode, CaptureMode::Local);
         let cfg = Config::parse(&with_network("")).unwrap();
-        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        assert_eq!(cfg.capture.mode, CaptureMode::Forward);
         assert!(Config::parse(&with_network("[capture]\nmode = \"other\"\n")).is_err());
         assert!(Config::parse(&with_network("[capture]\nbogus = 1\n")).is_err());
     }
