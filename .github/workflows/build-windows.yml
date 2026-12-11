@@ -70,7 +70,7 @@ jobs:
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force $dir | Out-Null
           $wd = "windivert/WinDivert-$env:WINDIVERT_VERSION-A"
-          Copy-Item "target/$env:TARGET/release/tetherlink.exe" $dir
+          Copy-Item "target/$env:TARGET/release/tetherlink.exe", "target/$env:TARGET/release/tetherlink-gui.exe" $dir
           Copy-Item "$wd/x64/WinDivert.dll", "$wd/x64/WinDivert64.sys" $dir
           Copy-Item "$wd/LICENSE" "$dir/WinDivert-LICENSE"
           Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md, config.example.toml $dir

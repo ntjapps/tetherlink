@@ -13,14 +13,16 @@ normal routing, DNS and network policy.
 Early development. Stages 1 and 2 are in place: `tetherlink start` brings up
 the hotspot, gives it its gateway address, answers DHCP and relays the
 traffic of connected devices to the internet through the PC's own connection
-(TCP, UDP, DNS and ping).
+(TCP, UDP, DNS and ping). A first version of the GUI (a window and a tray
+icon, `tetherlink-gui.exe`) runs the same engine, see [GUI](#gui).
 
 | Stage | Scope |
 |---|---|
 | 1 | Hotspot via Wi-Fi Direct legacy mode, DHCP, client list |
 | 2 | Packet capture (WinDivert), TCP, UDP and ICMP relaying, DNS |
 | 3 | CLI commands, client list, allow/block by MAC, watchdog |
-| 4 | Probe mode, tray icon, Windows service |
+| 4 | GUI: window and tray icon (first version in place) |
+| 5 | Probe mode, Windows service |
 
 ## How it works
 
@@ -52,7 +54,7 @@ capture; tetherlink takes every one of them and Windows forwards nothing.
 
 - Windows 10/11 x64 with a Wi-Fi adapter that supports Wi-Fi Direct
 - Administrator rights (needed to run the hotspot, assign its address and load
-  the WinDivert driver)
+  the WinDivert driver); `tetherlink-gui.exe` asks for them itself
 - `WinDivert.dll` and `WinDivert64.sys` next to `tetherlink.exe` (they are
   part of the release package)
 - Windows Mobile Hotspot turned off; it uses the same Wi-Fi hardware. The
@@ -170,6 +172,40 @@ connection requests from nearby devices that never complete was seen to
 disconnect the other devices each time a request timed out, so it is off by
 default; devices joining with the SSID and passphrase do not need it.
 
+## GUI
+
+`tetherlink-gui.exe` is a small window with a tray icon around the same
+engine as `tetherlink start`. Start it by double-clicking it; Windows asks for
+administrator rights (the prompt is part of the program, it needs them for the
+same reasons as the command line). Keep it in the folder with
+`WinDivert.dll` and `WinDivert64.sys`, like `tetherlink.exe`. It reads and
+writes `tetherlink.toml` in its own folder.
+
+- Header: the state (stopped, starting, running, restarting, stopping; a
+  failure is shown with its reason) and a Start/Stop button. Starting and
+  stopping never freeze the window.
+- Hotspot: the network name and the passphrase, which is hidden until you
+  press Show; Copy puts it on the clipboard.
+- Devices: address, MAC address and host name (when the device was given an
+  address by tetherlink), bytes sent and received and open flows per device,
+  refreshed every second.
+- Settings: network name, passphrase and capture mode. They are checked with
+  the same rules as the config file and written into `tetherlink.toml`; all
+  other settings and the comments in the file are kept, and a missing file is
+  created from the example. Changes apply the next time the hotspot starts.
+- Log: the last 500 lines at info level and above (set `RUST_LOG` for more
+  detail).
+
+Closing the window hides it in the notification area (it may sit under the
+arrow). The tray icon turns green while the hotspot runs, its tooltip shows
+the state and the number of devices, a click opens the window again, and its
+menu has Open, Start/Stop and Quit. Quit stops the hotspot with the same
+cleanup as Ctrl+C in `tetherlink start` (capture first, forwarding restored,
+access point stopped) and then exits.
+
+Only one hotspot can run at a time: if `tetherlink start` or another window is
+already running, the second one says so instead of starting.
+
 ## Building
 
 Builds run on GitHub Actions (`Build (Windows)` workflow, started manually).
@@ -178,6 +214,10 @@ Locally on Windows:
 ```
 cargo build --release --target x86_64-pc-windows-msvc
 ```
+
+This builds `tetherlink.exe` and `tetherlink-gui.exe`; both are in the
+release package. The GUI's icon and administrator manifest are embedded when
+building on Windows (the resource compiler from the Windows SDK is needed).
 
 ## License
 
