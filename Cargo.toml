@@ -1,6 +1,6 @@
 [package]
 name = "tetherlink"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Windows hotspot that shares the PC's own connection through a user-space network stack"
@@ -44,6 +44,8 @@ windows = { version = "0.61", features = [
     "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Foundation",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
     "Security_Credentials",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

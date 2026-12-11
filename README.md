@@ -18,7 +18,7 @@ icon, `tetherlink-gui.exe`) runs the same engine, see [GUI](#gui).
 
 | Stage | Scope |
 |---|---|
-| 1 | Hotspot via Wi-Fi Direct legacy mode, DHCP, client list |
+| 1 | Hotspot via Windows Mobile Hotspot or Wi-Fi Direct legacy mode, DHCP, client list |
 | 2 | Packet capture (WinDivert), TCP, UDP and ICMP relaying, DNS |
 | 3 | CLI commands, client list, allow/block by MAC, watchdog |
 | 4 | GUI: window and tray icon (first version in place) |
@@ -31,7 +31,9 @@ Packets that devices send on the hotspot network are captured with
 IPv4 from the hotspot subnet) and terminated in a user-space TCP/IP stack.
 Each TCP connection and UDP flow is then re-created as an ordinary socket of
 the PC, so it follows the PC's normal routing, DNS and network policy.
-Internet Connection Sharing's NAT is never turned on. By default
+Internet Connection Sharing's NAT is never turned on by tetherlink (with
+`hotspot.method = "mobile-hotspot"` Windows switches ICS on itself; see
+[Hotspot method](#hotspot-method) for why that does not matter). By default
 (`capture.mode = "forward"`) IP forwarding is enabled on the hotspot
 interface only, so that Windows hands the packets for other hosts to the
 capture; tetherlink takes every one of them and Windows forwards nothing.
@@ -52,14 +54,16 @@ capture; tetherlink takes every one of them and Windows forwards nothing.
 
 ## Requirements
 
-- Windows 10/11 x64 with a Wi-Fi adapter that supports Wi-Fi Direct
+- Windows 10/11 x64 with a Wi-Fi adapter that supports Mobile Hotspot (the
+  default method) or Wi-Fi Direct (`hotspot.method = "wifi-direct"`)
 - Administrator rights (needed to run the hotspot, assign its address and load
   the WinDivert driver); `tetherlink-gui.exe` asks for them itself
 - `WinDivert.dll` and `WinDivert64.sys` next to `tetherlink.exe` (they are
   part of the release package)
-- Windows Mobile Hotspot turned off; it uses the same Wi-Fi hardware. The
-  Internet Connection Sharing service may keep running: tetherlink takes the
-  hotspot's packets before it sees them
+- With the default method Windows' Mobile Hotspot is started and stopped by
+  tetherlink; with `"wifi-direct"` it must be off, because it uses the same
+  Wi-Fi hardware. The Internet Connection Sharing service may keep running:
+  tetherlink takes the hotspot's packets before it sees them
 
 Security software may flag or block the WinDivert driver (a packet-capture
 driver is something malware uses too). The files are the unmodified, signed
@@ -99,6 +103,52 @@ tears the whole setup down (the capture first, then the relay, the adapter
 address and the access point) and rebuilds it after 2, 4, 8, 16 and 30
 seconds, and gives up after five failed attempts in a row. Leases are kept
 across rebuilds.
+
+### Hotspot method
+
+`hotspot.method` in the config file decides how the access point is created:
+
+- `"mobile-hotspot"` (default): tetherlink asks Windows to run its own Mobile
+  Hotspot (`NetworkOperatorTetheringManager`) with the network name and
+  passphrase from the config file. This is the default because it keeps
+  devices associated reliably: with a Wi-Fi Direct access point, some
+  adapters (seen on a Realtek RTL8822CE that was also connected to a 5 GHz
+  network on the same radio) disconnect the devices every few minutes, while
+  Windows' Mobile Hotspot on the same radio kept them for as long as it was
+  watched.
+- `"wifi-direct"`: tetherlink creates a Wi-Fi Direct legacy access point of its
+  own (`hotspot.wifi_direct_connections` applies to this method only).
+
+Either way tetherlink does the rest itself: it answers DHCP, captures the
+devices' packets and relays them from the PC. With Mobile Hotspot, Windows
+also switches its Internet Connection Sharing on for the hotspot adapter, but
+that is bypassed: tetherlink captures every packet before ICS's NAT sees it
+(that NAT is what leaves devices without internet on some setups, such as with
+a VPN or WARP as the PC's connection), and answers DHCP before ICS does. Be
+aware of the following with `"mobile-hotspot"`:
+
+- tetherlink sets the Mobile Hotspot's network name and password. They are
+  not put back when tetherlink exits (Windows does not allow reading the old
+  password, so it cannot be restored): afterwards Windows' own Mobile Hotspot
+  settings show tetherlink's name and password. Mobile Hotspot is stopped on
+  exit. If it is already on when tetherlink starts, tetherlink stops it and
+  starts it again with its settings (a warning is logged).
+- Windows' "turn off hotspot automatically when no device is connected" timer
+  is switched off while tetherlink runs (on Windows 10 version 2004 and later)
+  and switched back on when it exits.
+- Windows needs a connection it can share. By default the one it uses for the
+  internet; if that one cannot be shared (a VPN or WARP adapter, for example),
+  the first other connected one that can is used. Which one is logged (by
+  name only). `hotspot.share_from = "<connection name>"` (the name shown in
+  Settings > Network) chooses one yourself.
+- `network.subnet` must be `192.168.137.0/24`, the address Windows gives its
+  Mobile Hotspot (the default). Use `"wifi-direct"` for another subnet.
+- If the hotspot is turned off in Windows' settings while tetherlink runs, it
+  is treated like any other loss of the access point and rebuilt.
+- The radio tuning below applies to both methods.
+
+If you used a custom `network.subnet` before this setting existed, add
+`method = "wifi-direct"` to `[hotspot]` to keep that behaviour.
 
 ### DHCP mode
 
@@ -169,10 +219,13 @@ not get an address at all. If `capture.mode` is set to `"local"`, set it to
 
 If devices drop off the hotspot now and then (a phone reports "IP
 configuration failure" or "no internet" and reconnects or gives up), check
-whether `hotspot.wifi_direct_connections` is on. Answering Wi-Fi Direct
-connection requests from nearby devices that never complete was seen to
-disconnect the other devices each time a request timed out, so it is off by
-default; devices joining with the SSID and passphrase do not need it.
+whether `hotspot.method` is `"wifi-direct"`: that kind of access point was
+seen to lose its devices every few minutes on some adapters, and
+`"mobile-hotspot"` (the default) does not. With `"wifi-direct"`, also check
+`hotspot.wifi_direct_connections`: answering Wi-Fi Direct connection requests
+from nearby devices that never complete was seen to disconnect the other
+devices each time a request timed out, so it is off by default; devices
+joining with the SSID and passphrase do not need it.
 
 ### Radio tuning
 
@@ -209,7 +262,7 @@ none, it creates one with a randomly generated passphrase.
   refreshed every second. A device counts as connected while it has had
   traffic in the last minute or was given or renewed an address during this
   run.
-- Settings: network name, passphrase and capture mode. They are checked with
+- Settings: network name, passphrase, hotspot method and capture mode. They are checked with
   the same rules as the config file and written into `tetherlink.toml`; all
   other settings and the comments in the file are kept, and a missing file is
   created from the example. The passphrase of the example config is refused.

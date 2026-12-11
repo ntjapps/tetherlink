@@ -1,5 +1,5 @@
-//! The few settings the GUI edits: the hotspot name, its passphrase and the
-//! capture mode.
+//! The few settings the GUI edits: the hotspot name, its passphrase, how the
+//! access point is created and the capture mode.
 //!
 //! They are written into the config file with `toml_edit`, so every other key
 //! and every comment in the file stays as it is. What is saved always passes
@@ -16,7 +16,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use toml_edit::{value, DocumentMut};
 
-use crate::config::{describe_error_at, CaptureMode, Config};
+use crate::config::{describe_error_at, CaptureMode, Config, HotspotMethod};
 
 /// A new config file starts from the documented example.
 const TEMPLATE: &str = include_str!("../config.example.toml");
@@ -31,6 +31,7 @@ const PASSPHRASE_ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTU
 pub struct Settings {
     pub ssid: String,
     pub passphrase: String,
+    pub method: HotspotMethod,
     pub capture: CaptureMode,
 }
 
@@ -40,6 +41,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("ssid", &self.ssid)
             .field("passphrase", &"<hidden>")
+            .field("method", &self.method)
             .field("capture", &self.capture)
             .finish()
     }
@@ -78,6 +80,7 @@ impl Settings {
         Ok(Self {
             ssid: string_at(&doc, "hotspot", "ssid").unwrap_or(defaults.ssid),
             passphrase: string_at(&doc, "hotspot", "passphrase").unwrap_or(defaults.passphrase),
+            method: method_of(&doc),
             capture: capture_of(&doc),
         })
     }
@@ -86,6 +89,7 @@ impl Settings {
         Self {
             ssid: string_at(doc, "hotspot", "ssid").unwrap_or_default(),
             passphrase: string_at(doc, "hotspot", "passphrase").unwrap_or_default(),
+            method: method_of(doc),
             capture: capture_of(doc),
         }
     }
@@ -113,6 +117,7 @@ impl Settings {
         let mut doc = parse_document(existing)?;
         set_string(&mut doc, "hotspot", "ssid", &self.ssid)?;
         set_string(&mut doc, "hotspot", "passphrase", &self.passphrase)?;
+        set_string(&mut doc, "hotspot", "method", self.method.as_str())?;
         set_string(&mut doc, "capture", "mode", self.capture.as_str())?;
         let text = doc.to_string();
         Config::parse(&text)?;
@@ -126,6 +131,14 @@ fn string_at(doc: &DocumentMut, section: &str, key: &str) -> Option<String> {
         .get(key)?
         .as_str()
         .map(str::to_owned)
+}
+
+/// `wifi-direct` selects that method; anything else, or nothing, the default.
+fn method_of(doc: &DocumentMut) -> HotspotMethod {
+    match string_at(doc, "hotspot", "method").as_deref() {
+        Some("wifi-direct") => HotspotMethod::WifiDirect,
+        _ => HotspotMethod::default(),
+    }
 }
 
 /// `local` selects the local mode; anything else, or nothing, the default.
@@ -280,6 +293,7 @@ mod tests {
             ssid: ssid.into(),
             passphrase: passphrase.into(),
             capture,
+            method: HotspotMethod::WifiDirect,
         }
     }
 
@@ -288,6 +302,7 @@ mod tests {
 # the name devices see
 ssid = "old-name"   # keep this comment
 passphrase = "old-passphrase"
+method = "wifi-direct"
 wifi_direct_connections = true
 
 [network]
@@ -306,6 +321,7 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(defaults.ssid, "tetherlink");
         assert_eq!(defaults.passphrase, "");
         assert_eq!(defaults.capture, CaptureMode::Forward);
+        assert_eq!(defaults.method, HotspotMethod::MobileHotspot);
         assert!(defaults.validate().is_err());
         let own = Settings {
             passphrase: "my-own-passphrase".into(),
@@ -387,10 +403,40 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(loaded.ssid, "old-name");
         assert_eq!(loaded.passphrase, "old-passphrase");
         assert_eq!(loaded.capture, CaptureMode::Forward);
+        assert_eq!(loaded.method, HotspotMethod::WifiDirect);
         fs::write(dir.file(), "[capture]\nmode = \"local\"\n").unwrap();
         let loaded = Settings::load(&dir.file()).unwrap();
         assert_eq!(loaded.capture, CaptureMode::Local);
         assert_eq!(loaded.ssid, "tetherlink");
+        assert_eq!(loaded.method, HotspotMethod::MobileHotspot);
+    }
+
+    #[test]
+    fn the_method_is_saved_and_read_back() {
+        let dir = TempDir::new("method");
+        fs::write(dir.file(), CONFIG).unwrap();
+        // The file's own subnet is not the Mobile Hotspot one, so it is refused.
+        let mobile = Settings {
+            method: HotspotMethod::MobileHotspot,
+            ..settings("net", "long-enough-pass", CaptureMode::Forward)
+        };
+        let message = format!("{:#}", mobile.save(&dir.file()).unwrap_err());
+        assert!(message.contains("192.168.137.0/24"), "{message}");
+        assert_eq!(fs::read_to_string(dir.file()).unwrap(), CONFIG);
+        // A file on the default subnet takes either method.
+        let text = CONFIG
+            .replace("10.20.30.0/24", "192.168.137.0/24")
+            .replace("10.20.30.", "192.168.137.");
+        fs::write(dir.file(), &text).unwrap();
+        mobile.save(&dir.file()).unwrap();
+        let saved = fs::read_to_string(dir.file()).unwrap();
+        assert!(saved.contains("method = \"mobile-hotspot\""), "{saved}");
+        assert_eq!(Settings::load(&dir.file()).unwrap(), mobile);
+        let direct = settings("net", "long-enough-pass", CaptureMode::Forward);
+        direct.save(&dir.file()).unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap(), direct);
+        let cfg = Config::load(&dir.file()).unwrap();
+        assert_eq!(cfg.hotspot.method, HotspotMethod::WifiDirect);
     }
 
     #[test]

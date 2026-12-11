@@ -11,6 +11,9 @@ use crate::mac::Mac;
 /// Config file name used when no path is given.
 pub const DEFAULT_FILE: &str = "tetherlink.toml";
 
+/// The only network Windows' Mobile Hotspot hands out.
+const MOBILE_HOTSPOT_SUBNET: &str = "192.168.137.0/24";
+
 /// The passphrase in `config.example.toml`: public, so never accepted.
 pub const EXAMPLE_PASSPHRASE: &str = "change-me-please";
 
@@ -49,6 +52,33 @@ pub struct Hotspot {
     /// answering requests that never complete was seen to drop those devices.
     #[serde(default)]
     pub wifi_direct_connections: bool,
+    /// How the access point is created.
+    #[serde(default)]
+    pub method: HotspotMethod,
+    /// With `mobile-hotspot`: the name of the network connection to share
+    /// from, instead of choosing one automatically.
+    #[serde(default)]
+    pub share_from: Option<String>,
+}
+
+/// How the Wi-Fi access point is created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HotspotMethod {
+    /// Windows' own Mobile Hotspot (tetherlink replaces its DHCP and routing).
+    #[default]
+    MobileHotspot,
+    /// A Wi-Fi Direct advertisement publisher in legacy mode.
+    WifiDirect,
+}
+
+impl HotspotMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotspotMethod::MobileHotspot => "mobile-hotspot",
+            HotspotMethod::WifiDirect => "wifi-direct",
+        }
+    }
 }
 
 // Hand-written so `check-config` and logs never print the passphrase.
@@ -58,6 +88,8 @@ impl std::fmt::Debug for Hotspot {
             .field("ssid", &self.ssid)
             .field("passphrase", &"<hidden>")
             .field("wifi_direct_connections", &self.wifi_direct_connections)
+            .field("method", &self.method)
+            .field("share_from", &self.share_from)
             .finish()
     }
 }
@@ -339,7 +371,19 @@ impl Config {
         if passphrase == EXAMPLE_PASSPHRASE {
             bail!("hotspot.passphrase is still the example value: choose your own passphrase");
         }
+        if let Some("") = self.hotspot.share_from.as_deref() {
+            bail!("hotspot.share_from must not be empty (leave it out to choose automatically)");
+        }
         self.validate_network()?;
+        if self.hotspot.method == HotspotMethod::MobileHotspot
+            && self.network.subnet()?.to_string() != MOBILE_HOTSPOT_SUBNET
+        {
+            bail!(
+                "network.subnet must be {MOBILE_HOTSPOT_SUBNET} with hotspot.method = \
+                 \"mobile-hotspot\", the only network Windows gives Mobile Hotspot; set \
+                 hotspot.method = \"wifi-direct\" to use another subnet"
+            );
+        }
         if !(1..=86_400).contains(&self.udp.idle_timeout_secs) {
             bail!("udp.idle_timeout_secs must be between 1 and 86400");
         }
@@ -511,6 +555,11 @@ mod tests {
         format!("[hotspot]\nssid = \"x\"\npassphrase = \"12345678\"\n{extra}")
     }
 
+    /// Like `with_network`, for the Wi-Fi Direct method, which allows any subnet.
+    fn with_direct_network(extra: &str) -> String {
+        with_network(&format!("method = \"wifi-direct\"\n{extra}"))
+    }
+
     fn network_err(subnet: &str, start: &str, end: &str) -> String {
         let text = with_network(&format!(
             "[network]\nsubnet = \"{subnet}\"\ndhcp_range_start = \"{start}\"\n\
@@ -567,7 +616,7 @@ mod tests {
     }
 
     fn network_ok(subnet: &str, start: &str, end: &str) -> bool {
-        let text = with_network(&format!(
+        let text = with_direct_network(&format!(
             "[network]\nsubnet = \"{subnet}\"\ndhcp_range_start = \"{start}\"\n\
              dhcp_range_end = \"{end}\"\nlease_hours = 12\n"
         ));
@@ -652,11 +701,78 @@ mod tests {
 
     #[test]
     fn custom_subnet_with_matching_range_is_accepted() {
-        let text = with_network(
+        let text = with_direct_network(
             "[network]\nsubnet = \"10.5.0.0/16\"\ndhcp_range_start = \"10.5.1.10\"\n\
              dhcp_range_end = \"10.5.1.200\"\nlease_hours = 1\n",
         );
         assert!(Config::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn method_defaults_to_mobile_hotspot() {
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert_eq!(cfg.hotspot.method, HotspotMethod::MobileHotspot);
+        assert_eq!(cfg.hotspot.share_from, None);
+        assert_eq!(HotspotMethod::default().as_str(), "mobile-hotspot");
+    }
+
+    #[test]
+    fn method_is_parsed_from_its_two_names() {
+        for (name, want) in [
+            ("mobile-hotspot", HotspotMethod::MobileHotspot),
+            ("wifi-direct", HotspotMethod::WifiDirect),
+        ] {
+            let cfg = Config::parse(&with_network(&format!("method = \"{name}\"\n"))).unwrap();
+            assert_eq!(cfg.hotspot.method, want);
+            assert_eq!(want.as_str(), name);
+        }
+        for bad in ["wifi_direct", "Mobile-Hotspot", "ics", ""] {
+            let err = Config::parse(&with_network(&format!("method = \"{bad}\"\n")));
+            assert!(err.is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn mobile_hotspot_needs_the_windows_subnet() {
+        let network = "[network]\nsubnet = \"10.5.0.0/16\"\ndhcp_range_start = \"10.5.1.10\"\n\
+                       dhcp_range_end = \"10.5.1.200\"\nlease_hours = 1\n";
+        let err = Config::parse(&with_network(network))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("192.168.137.0/24"), "{err}");
+        assert!(err.contains("wifi-direct"), "{err}");
+        let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));
+        assert!(Config::parse(&explicit).is_err());
+        // Wi-Fi Direct takes it, and Mobile Hotspot takes its own subnet and
+        // a narrower range inside it.
+        assert!(Config::parse(&with_direct_network(network)).is_ok());
+        let own = "[network]\nsubnet = \"192.168.137.0/24\"\n\
+                   dhcp_range_start = \"192.168.137.20\"\n\
+                   dhcp_range_end = \"192.168.137.30\"\nlease_hours = 1\n";
+        assert!(Config::parse(&with_network(own)).is_ok());
+    }
+
+    #[test]
+    fn a_broken_network_is_reported_before_the_subnet_rule() {
+        let err = network_err("10.5.0.0/16", "10.5.1.50", "10.5.1.10");
+        assert!(err.contains("must not be after"), "{err}");
+    }
+
+    #[test]
+    fn share_from_is_optional_but_not_empty() {
+        let cfg = Config::parse(&with_network("share_from = \"My Wi-Fi\"\n")).unwrap();
+        assert_eq!(cfg.hotspot.share_from.as_deref(), Some("My Wi-Fi"));
+        let err = Config::parse(&with_network("share_from = \"\"\n")).unwrap_err();
+        assert!(err.to_string().contains("share_from"), "{err}");
+    }
+
+    #[test]
+    fn debug_output_shows_the_method_but_not_the_passphrase() {
+        let cfg = Config::parse(&with_network("share_from = \"Home\"\n")).unwrap();
+        let text = format!("{:?}", cfg.hotspot);
+        assert!(text.contains("MobileHotspot"), "{text}");
+        assert!(text.contains("Home"), "{text}");
+        assert!(!text.contains("12345678"), "{text}");
     }
 
     #[test]

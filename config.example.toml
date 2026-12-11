@@ -5,7 +5,19 @@
 [hotspot]
 ssid = "tetherlink"
 passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters; change it: this value is refused
-# Answer Wi-Fi Direct connection requests. Devices that join with the SSID and
+# How the access point is created:
+#   "mobile-hotspot" (default): Windows' own Mobile Hotspot. It keeps devices
+#     associated reliably. tetherlink sets Mobile Hotspot's network name and
+#     password to the ones here (they stay changed afterwards) and takes over
+#     addressing and routing itself, so Windows' internet sharing is bypassed.
+#     Needs network.subnet = 192.168.137.0/24, the address Windows gives it.
+#   "wifi-direct": a Wi-Fi Direct access point of tetherlink's own. Any subnet.
+method = "mobile-hotspot"
+# With "mobile-hotspot": the name of the network connection to share from (as
+# shown in Settings > Network). By default the one Windows uses for the
+# internet, or another connected one if that cannot be shared.
+# share_from = "My Wi-Fi"
+# With "wifi-direct": answer Wi-Fi Direct connection requests. Devices that join with the SSID and
 # passphrase do not need this; leave it off unless a device only connects
 # through Wi-Fi Direct. Requests that never complete can drop the other devices.
 wifi_direct_connections = false
