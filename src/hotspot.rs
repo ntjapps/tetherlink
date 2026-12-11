@@ -1,6 +1,11 @@
-//! The Wi-Fi access point: a Wi-Fi Direct advertisement publisher in "legacy"
-//! mode, which makes Windows broadcast an ordinary WPA2 network that any
-//! device can join with the SSID and passphrase.
+//! The Wi-Fi access point, created in one of two ways (`hotspot.method`):
+//! Windows' Mobile Hotspot (see `mobile_hotspot`) or a Wi-Fi Direct
+//! advertisement publisher in "legacy" mode, which makes Windows broadcast an
+//! ordinary WPA2 network that any device can join with the SSID and
+//! passphrase. `Hotspot` hides which one runs: `start` it, wait for `down`,
+//! drop it to stop the access point.
+//!
+//! The rest of this description is about the Wi-Fi Direct one.
 //!
 //! Legacy-mode clients are authenticated by the Wi-Fi stack itself and need
 //! nothing more. Only with `hotspot.wifi_direct_connections = true` is a
@@ -20,6 +25,13 @@
 //! requests, see `relay`), unless `dhcp.mode` hands it to Windows.
 
 use std::time::Duration;
+
+use anyhow::Result;
+
+use crate::{
+    config::{self, HotspotMethod},
+    mobile_hotspot,
+};
 
 /// Consecutive failed restarts before the watchdog gives up.
 const MAX_RESTARTS: u32 = 5;
@@ -69,11 +81,45 @@ impl RestartPolicy {
     }
 }
 
-#[cfg(windows)]
-pub use win::Hotspot;
-
 #[cfg(not(windows))]
-pub use other::Hotspot;
+use other::Hotspot as WifiDirect;
+#[cfg(windows)]
+use win::Hotspot as WifiDirect;
+
+/// A running access point, whichever way it was made. Dropping it stops it.
+pub enum Hotspot {
+    WifiDirect(WifiDirect),
+    Mobile(mobile_hotspot::Hotspot),
+}
+
+impl Hotspot {
+    /// Start the access point the config asks for and wait until it is up.
+    pub async fn start(cfg: &config::Hotspot) -> Result<Self> {
+        let (ssid, passphrase) = (&cfg.ssid, &cfg.passphrase);
+        match cfg.method {
+            HotspotMethod::WifiDirect => {
+                let direct = cfg.wifi_direct_connections;
+                let hotspot = WifiDirect::start(ssid, passphrase, direct).await?;
+                Ok(Self::WifiDirect(hotspot))
+            }
+            HotspotMethod::MobileHotspot => {
+                let share_from = cfg.share_from.as_deref();
+                let hotspot = mobile_hotspot::Hotspot::start(ssid, passphrase, share_from).await?;
+                Ok(Self::Mobile(hotspot))
+            }
+        }
+    }
+
+    /// Completes when Windows stops or aborts the access point (or it is
+    /// turned off), with the reason. The caller drops this hotspot and builds
+    /// a new one.
+    pub async fn down(&mut self) -> anyhow::Error {
+        match self {
+            Self::WifiDirect(hotspot) => hotspot.down().await,
+            Self::Mobile(hotspot) => hotspot.down().await,
+        }
+    }
+}
 
 #[cfg(windows)]
 mod win {

@@ -1,0 +1,563 @@
+//! The access point made by Windows' Mobile Hotspot
+//! (`NetworkOperatorTetheringManager`).
+//!
+//! Wi-Fi Direct legacy access points were seen to lose their clients every few
+//! minutes on a radio that is also connected to a Wi-Fi network; Mobile
+//! Hotspot on the same radio did not. So tetherlink can ask Windows to run its
+//! Mobile Hotspot with the configured name and passphrase and then do what it
+//! always does: answer DHCP and relay the clients' traffic itself. Mobile
+//! Hotspot turns on Windows' Internet Connection Sharing for the hotspot
+//! adapter; tetherlink captures the clients' packets before ICS sees them, so
+//! ICS's addressing and NAT never get a say.
+//!
+//! The pieces that decide something are plain functions over small types
+//! (which connection to share from, what a failure status means); the
+//! WinRT calls are in the `win` module.
+//!
+//! Mobile Hotspot's own settings are changed for good: its network name and
+//! password become tetherlink's (they cannot be read back to restore them
+//! later). The "turn off when no device is connected" timer is switched off
+//! while tetherlink runs and back on afterwards, and the hotspot is stopped
+//! on exit.
+
+// The pieces below are used by the Windows backend only; on other systems just
+// the tests run them.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use anyhow::{bail, Result};
+
+/// Whether a connection may be shared, as `TetheringCapability` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tethering {
+    Enabled,
+    /// Not allowed; the reason in words.
+    Disabled(&'static str),
+    /// The capability could not be read.
+    Unknown,
+}
+
+impl Tethering {
+    /// From the numeric value of `TetheringCapability`.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Tethering::Enabled,
+            1 => Tethering::Disabled("disabled by group policy"),
+            2 => Tethering::Disabled("not supported by the hardware"),
+            3 => Tethering::Disabled("disabled by the mobile operator"),
+            4 => Tethering::Disabled("not available in this edition of Windows"),
+            5 => Tethering::Disabled("a required app is not installed"),
+            7 => Tethering::Disabled("disabled by the system"),
+            _ => Tethering::Disabled("disabled for an unknown reason"),
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Tethering::Enabled => "can be shared",
+            Tethering::Disabled(reason) => reason,
+            Tethering::Unknown => "could not be checked",
+        }
+    }
+}
+
+/// How well a connection is connected, from `NetworkConnectivityLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    None,
+    Local,
+    Constrained,
+    Internet,
+}
+
+impl Level {
+    /// From the numeric value of `NetworkConnectivityLevel`.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Level::Local,
+            2 => Level::Constrained,
+            3 => Level::Internet,
+            _ => Level::None,
+        }
+    }
+}
+
+/// A network connection Mobile Hotspot could share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// The connection's name, as Windows shows it.
+    pub name: String,
+    /// The one Windows uses for the internet.
+    pub is_internet: bool,
+    pub level: Level,
+    pub tethering: Tethering,
+}
+
+/// Choose the connection to share, as an index into `candidates`.
+///
+/// With `share_from` that connection (by name, ignoring case) or an error.
+/// Otherwise the connection Windows uses for the internet if it can be shared
+/// (VPN and tunnel adapters such as WARP often are that connection but cannot
+/// be), else the first connected one that can.
+pub fn choose(candidates: &[Candidate], share_from: Option<&str>) -> Result<usize> {
+    if let Some(wanted) = share_from {
+        let found = candidates
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(wanted));
+        let Some(index) = found else {
+            bail!(
+                "hotspot.share_from \"{wanted}\" is not a network connection of this PC \
+                 (found: {})",
+                names(candidates)
+            );
+        };
+        let candidate = &candidates[index];
+        if candidate.tethering != Tethering::Enabled {
+            bail!(
+                "Mobile Hotspot cannot share \"{}\": {}",
+                candidate.name,
+                candidate.tethering.reason()
+            );
+        }
+        return Ok(index);
+    }
+    let internet = (0..candidates.len()).filter(|&i| candidates[i].is_internet);
+    let others = (0..candidates.len())
+        .filter(|&i| !candidates[i].is_internet && candidates[i].level != Level::None);
+    let found = internet
+        .chain(others)
+        .find(|&i| candidates[i].tethering == Tethering::Enabled);
+    if let Some(index) = found {
+        return Ok(index);
+    }
+    if candidates.is_empty() {
+        bail!("this PC has no network connection to share: connect to a network first");
+    }
+    let reasons: Vec<String> = candidates
+        .iter()
+        .map(|c| format!("{} ({})", c.name, c.tethering.reason()))
+        .collect();
+    bail!(
+        "none of this PC's network connections can be shared by Mobile Hotspot: {}",
+        reasons.join(", ")
+    )
+}
+
+fn names(candidates: &[Candidate]) -> String {
+    let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// A start or stop that did not succeed, from `TetheringOperationStatus`, in
+/// words, with Windows' own additional message when there is one.
+pub fn failure_message(status_code: i32, additional: &str) -> String {
+    let text = match status_code {
+        2 => "the mobile broadband device is off",
+        3 => "the Wi-Fi radio is off (check airplane mode and the Wi-Fi switch)",
+        4 => "the carrier's entitlement check timed out",
+        5 => "the carrier's entitlement check failed",
+        6 => "another Mobile Hotspot operation is still in progress, try again in a moment",
+        7 => "the Bluetooth device is off",
+        8 => "the network connection has limited connectivity",
+        9 => "Mobile Hotspot is already on",
+        10 => "a radio restriction prevents it (airplane mode or a policy)",
+        11 => "the Wi-Fi band is in use by another connection and interferes",
+        _ => "unknown error",
+    };
+    let additional = additional.trim();
+    if additional.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text} ({additional})")
+    }
+}
+
+/// Whether Mobile Hotspot is running, from `TetheringOperationalState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Unknown,
+    On,
+    Off,
+    InTransition,
+}
+
+impl State {
+    /// From the numeric value of `TetheringOperationalState`.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => State::On,
+            2 => State::Off,
+            3 => State::InTransition,
+            _ => State::Unknown,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::Hotspot;
+
+#[cfg(not(windows))]
+pub use other::Hotspot;
+
+#[cfg(windows)]
+mod win {
+    use std::time::Duration;
+
+    use anyhow::{anyhow, bail, Context, Result};
+    use tokio::time::{sleep, timeout};
+    use tracing::{debug, info, warn};
+    use windows::{
+        core::HSTRING,
+        Networking::{
+            Connectivity::{ConnectionProfile, NetworkInformation},
+            NetworkOperators::{
+                NetworkOperatorTetheringManager as Manager,
+                NetworkOperatorTetheringOperationResult, TetheringOperationStatus,
+                TetheringOperationalState, TetheringWiFiBand,
+            },
+        },
+        Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
+    };
+
+    use super::{choose, failure_message, Candidate, Level, State, Tethering};
+
+    /// How long starting or stopping may take.
+    const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How often `down` looks at whether Mobile Hotspot is still on.
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// Mobile Hotspot, started by tetherlink. Dropping it stops it.
+    pub struct Hotspot {
+        manager: Manager,
+        /// The "turn off when no device is connected" timer was on and is off
+        /// until this is dropped.
+        timeout_disabled: bool,
+    }
+
+    impl Hotspot {
+        /// Choose a connection to share, set Mobile Hotspot's name and
+        /// passphrase, and turn it on.
+        pub async fn start(ssid: &str, passphrase: &str, share_from: Option<&str>) -> Result<Self> {
+            // WinRT needs the thread to be in the multithreaded apartment. An
+            // error just means COM was already initialised, which is fine.
+            // SAFETY: plain COM/WinRT initialisation call with a valid flag.
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
+            let profiles = profiles()?;
+            let candidates: Vec<Candidate> = profiles.iter().map(|(c, _)| c.clone()).collect();
+            let index = choose(&candidates, share_from)?;
+            let (chosen, profile) = &profiles[index];
+            if chosen.is_internet {
+                info!(connection = %chosen.name, "Mobile Hotspot shares this connection");
+            } else {
+                info!(
+                    connection = %chosen.name,
+                    "the internet connection cannot be shared by Mobile Hotspot; sharing this one"
+                );
+            }
+            let manager = Manager::CreateFromConnectionProfile(profile)
+                .context("creating the Mobile Hotspot manager")?;
+
+            if manager.TetheringOperationalState()? == TetheringOperationalState::On {
+                warn!("Mobile Hotspot was already on: restarting it with tetherlink's settings");
+                run(manager.StopTetheringAsync()?, "stopping Mobile Hotspot").await?;
+            }
+
+            let config = manager.GetCurrentAccessPointConfiguration()?;
+            config.SetSsid(&HSTRING::from(ssid))?;
+            config.SetPassphrase(&HSTRING::from(passphrase))?;
+            // Newer Windows only: let Windows pick the band.
+            match config.IsBandSupported(TetheringWiFiBand::Auto) {
+                Ok(true) => {
+                    if let Err(e) = config.SetBand(TetheringWiFiBand::Auto) {
+                        debug!("Mobile Hotspot band not set: {e}");
+                    }
+                }
+                Ok(false) => debug!("Mobile Hotspot has no automatic band"),
+                Err(e) => debug!("Mobile Hotspot band not available: {e}"),
+            }
+            timeout(OPERATION_TIMEOUT, manager.ConfigureAccessPointAsync(&config)?)
+                .await
+                .context("timed out configuring Mobile Hotspot")?
+                .context("configuring Mobile Hotspot")?;
+
+            let timeout_disabled = disable_idle_timeout();
+            let started = run(manager.StartTetheringAsync()?, "starting Mobile Hotspot").await;
+            if let Err(e) = started {
+                if timeout_disabled {
+                    let _ = Manager::EnableNoConnectionsTimeout();
+                }
+                return Err(e);
+            }
+            info!(ssid, "hotspot is up (Mobile Hotspot)");
+            Ok(Self {
+                manager,
+                timeout_disabled,
+            })
+        }
+
+        /// Completes when Mobile Hotspot is turned off, by the user or by
+        /// Windows. The caller drops this hotspot and builds a new one.
+        pub async fn down(&mut self) -> anyhow::Error {
+            loop {
+                sleep(POLL_INTERVAL).await;
+                match self.manager.TetheringOperationalState() {
+                    Ok(state) if State::from_code(state.0) == State::Off => {
+                        return anyhow!("Mobile Hotspot was turned off");
+                    }
+                    Ok(_) => {}
+                    Err(e) => debug!("Mobile Hotspot state not readable: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Hotspot {
+        fn drop(&mut self) {
+            let off = self
+                .manager
+                .TetheringOperationalState()
+                .is_ok_and(|state| State::from_code(state.0) == State::Off);
+            if off {
+                debug!("Mobile Hotspot was already off");
+            } else {
+                let stopped = self
+                    .manager
+                    .StopTetheringAsync()
+                    .and_then(|operation| operation.get())
+                    .context("stopping Mobile Hotspot")
+                    .and_then(check);
+                match stopped {
+                    Ok(()) => info!("hotspot stopped (Mobile Hotspot)"),
+                    Err(e) => warn!("{e:#}"),
+                }
+            }
+            if self.timeout_disabled {
+                if let Err(e) = Manager::EnableNoConnectionsTimeout() {
+                    debug!("Mobile Hotspot idle timer not turned back on: {e}");
+                }
+            }
+        }
+    }
+
+    /// Turn off Mobile Hotspot's "no devices connected" timer (Windows 10 2004
+    /// and later). True if it was on and is now off, so it must be turned on
+    /// again afterwards.
+    fn disable_idle_timeout() -> bool {
+        match Manager::IsNoConnectionsTimeoutEnabled() {
+            Ok(true) => match Manager::DisableNoConnectionsTimeout() {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("Mobile Hotspot idle timer not turned off: {e}");
+                    false
+                }
+            },
+            Ok(false) => false,
+            Err(e) => {
+                debug!("Mobile Hotspot idle timer not available: {e}");
+                false
+            }
+        }
+    }
+
+    /// Wait for a start or stop and turn a failed status into an error.
+    async fn run(
+        operation: windows_future::IAsyncOperation<NetworkOperatorTetheringOperationResult>,
+        what: &str,
+    ) -> Result<()> {
+        let result = timeout(OPERATION_TIMEOUT, operation)
+            .await
+            .map_err(|_| anyhow!("timed out {what}"))?
+            .with_context(|| what.to_owned())?;
+        check(result).with_context(|| what.to_owned())
+    }
+
+    fn check(result: NetworkOperatorTetheringOperationResult) -> Result<()> {
+        let status = result.Status()?;
+        if status == TetheringOperationStatus::Success {
+            return Ok(());
+        }
+        let additional = result.AdditionalErrorMessage()?.to_string();
+        bail!("{}", failure_message(status.0, &additional))
+    }
+
+    /// Every connection profile, the internet one first, with what is known of
+    /// it. Nothing here fails the whole list: a profile whose properties
+    /// cannot be read is described with what could be.
+    fn profiles() -> Result<Vec<(Candidate, ConnectionProfile)>> {
+        let mut all: Vec<(ConnectionProfile, bool)> = Vec::new();
+        if let Ok(internet) = NetworkInformation::GetInternetConnectionProfile() {
+            all.push((internet, true));
+        }
+        for profile in NetworkInformation::GetConnectionProfiles()? {
+            if !all.iter().any(|(known, _)| same_name(known, &profile)) {
+                all.push((profile, false));
+            }
+        }
+        Ok(all
+            .into_iter()
+            .map(|(profile, is_internet)| (describe(&profile, is_internet), profile))
+            .collect())
+    }
+
+    fn same_name(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
+        match (a.ProfileName(), b.ProfileName()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn describe(profile: &ConnectionProfile, is_internet: bool) -> Candidate {
+        let level = profile
+            .GetNetworkConnectivityLevel()
+            .map_or(Level::None, |level| Level::from_code(level.0));
+        let tethering = match Manager::GetTetheringCapabilityFromConnectionProfile(profile) {
+            Ok(capability) => Tethering::from_code(capability.0),
+            Err(_) => Tethering::Unknown,
+        };
+        Candidate {
+            name: profile.ProfileName().unwrap_or_default().to_string(),
+            is_internet,
+            level,
+            tethering,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod other {
+    use anyhow::{bail, Result};
+
+    /// Uninhabited: Mobile Hotspot only exists on Windows.
+    pub enum Hotspot {}
+
+    impl Hotspot {
+        pub async fn start(
+            _ssid: &str,
+            _passphrase: &str,
+            _share_from: Option<&str>,
+        ) -> Result<Self> {
+            bail!("tetherlink runs on Windows only")
+        }
+
+        pub async fn down(&mut self) -> anyhow::Error {
+            match *self {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(name: &str, is_internet: bool, level: Level, tethering: Tethering) -> Candidate {
+        Candidate {
+            name: name.to_owned(),
+            is_internet,
+            level,
+            tethering,
+        }
+    }
+
+    fn wifi(name: &str, is_internet: bool) -> Candidate {
+        profile(name, is_internet, Level::Internet, Tethering::Enabled)
+    }
+
+    fn blocked(name: &str, is_internet: bool) -> Candidate {
+        let reason = Tethering::Disabled("disabled by the system");
+        profile(name, is_internet, Level::Internet, reason)
+    }
+
+    #[test]
+    fn the_internet_connection_is_shared_when_it_can_be() {
+        let all = [wifi("Other", false), wifi("Home Wi-Fi", true)];
+        assert_eq!(choose(&all, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn another_connection_is_used_when_the_internet_one_cannot_be_shared() {
+        // The internet connection is a VPN or tunnel adapter, as with WARP.
+        let all = [blocked("WARP", true), wifi("Home Wi-Fi", false)];
+        assert_eq!(choose(&all, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn unconnected_or_unshareable_connections_are_skipped_in_order() {
+        let offline = profile("Old", false, Level::None, Tethering::Enabled);
+        let all = [
+            blocked("WARP", true),
+            offline,
+            blocked("Ethernet", false),
+            wifi("Phone", false),
+            wifi("Later", false),
+        ];
+        assert_eq!(choose(&all, None).unwrap(), 3);
+    }
+
+    #[test]
+    fn nothing_to_share_is_a_clear_error() {
+        let all = [blocked("WARP", true), blocked("Ethernet", false)];
+        let message = choose(&all, None).unwrap_err().to_string();
+        assert!(message.contains("WARP (disabled by the system)"), "{message}");
+        assert!(message.contains("Ethernet"), "{message}");
+        let message = choose(&[], None).unwrap_err().to_string();
+        assert!(message.contains("no network connection"), "{message}");
+        let unknown = [profile("X", true, Level::Internet, Tethering::Unknown)];
+        let message = choose(&unknown, None).unwrap_err().to_string();
+        assert!(message.contains("could not be checked"), "{message}");
+    }
+
+    #[test]
+    fn share_from_forces_a_connection_by_name_ignoring_case() {
+        let all = [wifi("Home Wi-Fi", true), wifi("Phone", false)];
+        assert_eq!(choose(&all, Some("phone")).unwrap(), 1);
+        assert_eq!(choose(&all, Some("Home Wi-Fi")).unwrap(), 0);
+    }
+
+    #[test]
+    fn share_from_reports_unknown_and_unshareable_connections() {
+        let all = [wifi("Home Wi-Fi", true), blocked("WARP", false)];
+        let message = choose(&all, Some("Cafe")).unwrap_err().to_string();
+        assert!(message.contains("\"Cafe\""), "{message}");
+        assert!(message.contains("Home Wi-Fi, WARP"), "{message}");
+        let message = choose(&all, Some("warp")).unwrap_err().to_string();
+        assert!(message.contains("cannot share \"WARP\""), "{message}");
+        assert!(message.contains("disabled by the system"), "{message}");
+    }
+
+    #[test]
+    fn capability_codes_map_to_reasons() {
+        assert_eq!(Tethering::from_code(0), Tethering::Enabled);
+        assert_eq!(
+            Tethering::from_code(1),
+            Tethering::Disabled("disabled by group policy")
+        );
+        assert!(matches!(Tethering::from_code(99), Tethering::Disabled(_)));
+    }
+
+    #[test]
+    fn level_and_state_codes_map() {
+        assert_eq!(Level::from_code(3), Level::Internet);
+        assert_eq!(Level::from_code(1), Level::Local);
+        assert_eq!(Level::from_code(0), Level::None);
+        assert_eq!(State::from_code(1), State::On);
+        assert_eq!(State::from_code(2), State::Off);
+        assert_eq!(State::from_code(3), State::InTransition);
+        assert_eq!(State::from_code(0), State::Unknown);
+    }
+
+    #[test]
+    fn failure_statuses_are_explained_with_windows_own_message() {
+        let message = failure_message(3, "");
+        assert!(message.contains("Wi-Fi radio is off"), "{message}");
+        let message = failure_message(6, "  busy  ");
+        assert!(message.contains("in progress"), "{message}");
+        assert!(message.ends_with("(busy)"), "{message}");
+        assert!(failure_message(10, "").contains("radio restriction"));
+        assert!(failure_message(11, "").contains("band"));
+        assert_eq!(failure_message(1, ""), "unknown error");
+    }
+}

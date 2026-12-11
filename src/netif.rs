@@ -23,6 +23,9 @@ const ADAPTER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// counts, so a stale adapter from an earlier session is not picked while the
 /// real one is still coming up.
 const ADAPTER_FALLBACK_WINDOW: Duration = Duration::from_secs(3);
+/// With a Mobile Hotspot: how long to wait for the adapter to hold the
+/// gateway address before taking a Wi-Fi Direct adapter that does not.
+const ADDRESS_WINDOW: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -74,34 +77,60 @@ pub fn pick_new_hotspot_adapter<'a>(
         .max_by_key(|a| a.if_index)
 }
 
+/// The adapter that is up and holds `ip`, a Wi-Fi Direct virtual adapter if
+/// there are several: Mobile Hotspot gives its adapter the gateway address
+/// itself, and may reuse an adapter from an earlier run.
+pub fn pick_adapter_with_address(now: &[AdapterInfo], ip: Ipv4Addr) -> Option<&AdapterInfo> {
+    now.iter()
+        .filter(|a| a.oper_up && a.has_address(ip))
+        .max_by_key(|a| (a.is_wifi_direct(), a.if_index))
+}
+
 /// Poll until the hotspot's adapter is up. `before` is the adapter list taken
 /// before the hotspot was started. A newly up adapter is awaited for most of
 /// `timeout`; only then is one that was already up accepted (Windows may reuse
 /// it across restarts).
+///
+/// With `address` (the gateway of a Mobile Hotspot) the adapter that holds it
+/// is taken as soon as it appears, and the other rules only apply once
+/// `ADDRESS_WINDOW` has passed: Windows may bring the adapter up before it has
+/// given it the address.
 pub async fn wait_for_hotspot_adapter(
     before: &[AdapterInfo],
+    address: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> Result<AdapterInfo> {
     let start = Instant::now();
     let deadline = start + timeout;
     let accept_existing_from = start + timeout.saturating_sub(ADAPTER_FALLBACK_WINDOW);
+    let accept_without_address_from = start + ADDRESS_WINDOW.min(timeout);
     loop {
         let now = list_adapters()?;
-        let picked = pick_new_hotspot_adapter(before, &now).or_else(|| {
-            if Instant::now() >= accept_existing_from {
-                pick_hotspot_adapter(before, &now)
-            } else {
-                None
+        if let Some(ip) = address {
+            if let Some(adapter) = pick_adapter_with_address(&now, ip) {
+                return Ok(adapter.clone());
             }
-        });
+        }
+        let without_address_ok =
+            address.is_none() || Instant::now() >= accept_without_address_from;
+        let picked = pick_new_hotspot_adapter(before, &now)
+            .filter(|_| without_address_ok)
+            .or_else(|| {
+                if without_address_ok && Instant::now() >= accept_existing_from {
+                    pick_hotspot_adapter(before, &now)
+                } else {
+                    None
+                }
+            });
         if let Some(adapter) = picked {
             return Ok(adapter.clone());
         }
         if Instant::now() >= deadline {
-            bail!(
-                "no Wi-Fi Direct virtual adapter came up within {} seconds",
-                timeout.as_secs()
-            );
+            let wanted = match address {
+                Some(ip) => format!("no adapter with {ip} or Wi-Fi Direct virtual adapter"),
+                None => "no Wi-Fi Direct virtual adapter".to_owned(),
+            };
+            bail!("{wanted} came up within {} seconds", timeout.as_secs());
         }
         debug!("hotspot adapter not up yet");
         sleep(ADAPTER_POLL_INTERVAL).await;
@@ -494,6 +523,32 @@ mod tests {
         let before = vec![adapter(7, WFD, true)];
         let now = before.clone();
         assert_eq!(pick_hotspot_adapter(&before, &now).unwrap().if_index, 7);
+    }
+
+    const GATEWAY: [u8; 4] = [192, 168, 137, 1];
+
+    #[test]
+    fn the_adapter_holding_the_gateway_address_is_found() {
+        let gateway = Ipv4Addr::from(GATEWAY);
+        let reused = with_ip(adapter(7, WFD, true), GATEWAY, 24);
+        let without = adapter(9, WFD, true);
+        let lan = with_ip(adapter(3, "Realtek PCIe GbE", true), [192, 168, 1, 5], 24);
+        let now = [lan.clone(), without.clone(), reused.clone()];
+        assert_eq!(pick_adapter_with_address(&now, gateway), Some(&reused));
+        // Not up, or no such address: nothing.
+        let mut down = reused;
+        down.oper_up = false;
+        let now = [down, without, lan];
+        assert_eq!(pick_adapter_with_address(&now, gateway), None);
+    }
+
+    #[test]
+    fn a_wifi_direct_adapter_wins_over_another_holder_of_the_address() {
+        let gateway = Ipv4Addr::from(GATEWAY);
+        let other = with_ip(adapter(20, "Some Virtual Switch", true), GATEWAY, 24);
+        let direct = with_ip(adapter(5, WFD, true), GATEWAY, 24);
+        let now = [other, direct.clone()];
+        assert_eq!(pick_adapter_with_address(&now, gateway), Some(&direct));
     }
 
     #[test]

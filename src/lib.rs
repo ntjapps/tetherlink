@@ -20,6 +20,7 @@ pub mod icon;
 pub mod instance;
 pub mod logbuf;
 mod mac;
+mod mobile_hotspot;
 mod netif;
 mod packet;
 mod ping;

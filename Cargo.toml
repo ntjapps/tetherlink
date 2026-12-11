@@ -44,6 +44,8 @@ windows = { version = "0.61", features = [
     "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Foundation",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
     "Security_Credentials",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
