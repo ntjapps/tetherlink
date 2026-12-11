@@ -176,10 +176,8 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "tetherlink-settings-{name}-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("tetherlink-settings-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
@@ -355,7 +353,10 @@ block = ["aa:bb:cc:dd:ee:ff"]
 
     #[test]
     fn debug_output_hides_the_passphrase() {
-        let text = format!("{:?}", settings("net", "very-secret-1", CaptureMode::Forward));
+        let text = format!(
+            "{:?}",
+            settings("net", "very-secret-1", CaptureMode::Forward)
+        );
         assert!(!text.contains("very-secret-1"), "{text}");
         assert!(text.contains("<hidden>"));
     }

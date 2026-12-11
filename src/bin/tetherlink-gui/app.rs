@@ -360,7 +360,11 @@ fn show_window(ctx: &egui::Context) {
 }
 
 fn show_label(shown: bool) -> &'static str {
-    if shown { "Hide" } else { "Show" }
+    if shown {
+        "Hide"
+    } else {
+        "Show"
+    }
 }
 
 fn capture_label(mode: CaptureMode) -> &'static str {

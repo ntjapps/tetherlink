@@ -173,7 +173,11 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("INFO"), "{}", lines[0]);
         assert!(lines[0].contains("lease granted"), "{}", lines[0]);
-        assert!(lines[0].contains("client=\"192.168.137.20\""), "{}", lines[0]);
+        assert!(
+            lines[0].contains("client=\"192.168.137.20\""),
+            "{}",
+            lines[0]
+        );
         assert!(lines[1].contains("WARN"), "{}", lines[1]);
         assert!(lines[1].contains("adapter gone"), "{}", lines[1]);
         assert!(!lines[0].contains('\n') && !lines[0].contains('\u{1b}'));
