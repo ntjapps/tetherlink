@@ -26,6 +26,11 @@ pub struct Config {
 pub struct Hotspot {
     pub ssid: String,
     pub passphrase: String,
+    /// Answer Wi-Fi Direct connection requests (off by default). Devices that
+    /// join the network with the SSID and passphrase do not need it, and
+    /// answering requests that never complete was seen to drop those devices.
+    #[serde(default)]
+    pub wifi_direct_connections: bool,
 }
 
 // Hand-written so `check-config` and logs never print the passphrase.
@@ -34,6 +39,7 @@ impl std::fmt::Debug for Hotspot {
         f.debug_struct("Hotspot")
             .field("ssid", &self.ssid)
             .field("passphrase", &"<hidden>")
+            .field("wifi_direct_connections", &self.wifi_direct_connections)
             .finish()
     }
 }
@@ -99,12 +105,12 @@ pub struct Dhcp {
 pub enum CaptureMode {
     /// Capture the packets addressed to this PC, without changing any system
     /// setting.
-    #[default]
     Local,
-    /// Also capture the packets Windows would forward, which needs IP
+    /// The default. Also capture the packets Windows would forward, which needs IP
     /// forwarding enabled on the hotspot interface (and on it only) while
     /// tetherlink runs. Every such packet is taken by tetherlink, so Windows
     /// itself forwards nothing.
+    #[default]
     Forward,
 }
 
@@ -322,7 +328,7 @@ mod tests {
         assert_eq!(cfg.network.lease_hours, 12);
         assert_eq!(cfg.udp.idle_timeout_secs, 60);
         assert_eq!(cfg.dhcp.mode, DhcpMode::Tetherlink);
-        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        assert_eq!(cfg.capture.mode, CaptureMode::Forward);
     }
 
     #[test]
@@ -332,7 +338,7 @@ mod tests {
         let cfg = Config::parse(&with_network("[capture]\nmode = \"local\"\n")).unwrap();
         assert_eq!(cfg.capture.mode, CaptureMode::Local);
         let cfg = Config::parse(&with_network("")).unwrap();
-        assert_eq!(cfg.capture.mode, CaptureMode::Local);
+        assert_eq!(cfg.capture.mode, CaptureMode::Forward);
         assert!(Config::parse(&with_network("[capture]\nmode = \"other\"\n")).is_err());
         assert!(Config::parse(&with_network("[capture]\nbogus = 1\n")).is_err());
     }
@@ -355,6 +361,19 @@ mod tests {
         }
         let cfg = Config::parse(&with_network("[udp]\nidle_timeout_secs = 5\n")).unwrap();
         assert_eq!(cfg.udp.idle_timeout_secs, 5);
+    }
+
+    #[test]
+    fn wifi_direct_connections_default_off() {
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert!(!cfg.hotspot.wifi_direct_connections);
+        let cfg = Config::parse(&with_network("").replacen(
+            "[hotspot]\n",
+            "[hotspot]\nwifi_direct_connections = true\n",
+            1,
+        ))
+        .unwrap();
+        assert!(cfg.hotspot.wifi_direct_connections);
     }
 
     #[test]

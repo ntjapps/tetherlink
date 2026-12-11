@@ -247,7 +247,13 @@ impl Relay {
             packet::parse_ipv4(&packet).map_or((None, None), |ip| (Some(ip.src), Some(ip.dst)));
 
         if let (Some(src), Some(dst)) = (src, dst) {
-            if action != Action::Dhcp && shared.rules.subnet.contains(src) {
+            // The PC's own hotspot address is in the subnet too: in forward
+            // mode its packets can reach the forward layer (and are dropped),
+            // but they are not a client's and prove nothing about the capture.
+            if action != Action::Dhcp
+                && shared.rules.subnet.contains(src)
+                && src != shared.gateway
+            {
                 if shared.clients.record_up(src, packet.len()) {
                     info!(
                         client = %src,
@@ -949,6 +955,39 @@ mod tests {
         assert_eq!(counters.tcp_flows.get(), 0);
         // The attempt still counts as the client's first packet.
         assert_eq!(f.relay.shared.clients.snapshot().len(), 1);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn packets_from_the_gateway_address_are_dropped_and_not_a_client() {
+        let mut f = fixture_with(no_dns(), DhcpMode::Tetherlink, CaptureMode::Forward);
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4(GATEWAY.octets(), [198, 51, 100, 7], 64)
+            .tcp(50000, 443, 1, 8192)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        let capture = f.capture.on(Layer::Forward);
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(syn).await.unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "nothing may be sent back");
+        let relay = &f.relay;
+        assert_eq!(
+            relay
+                .shared
+                .counters
+                .dropped(classify::Reason::BadSource)
+                .get(),
+            1
+        );
+        assert!(relay.shared.clients.snapshot().is_empty());
+        assert!(relay.health.first_client_packet.is_none());
         cleanup(&f);
     }
 
