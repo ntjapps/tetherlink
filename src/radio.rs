@@ -232,7 +232,10 @@ fn changed(before: PowerValues) -> (Option<u32>, Option<u32>) {
 /// What to write to change the values that `changed` returned: Maximum
 /// Performance for each of them.
 fn tuned((ac, dc): (Option<u32>, Option<u32>)) -> (Option<u32>, Option<u32>) {
-    (ac.map(|_| MAXIMUM_PERFORMANCE), dc.map(|_| MAXIMUM_PERFORMANCE))
+    (
+        ac.map(|_| MAXIMUM_PERFORMANCE),
+        dc.map(|_| MAXIMUM_PERFORMANCE),
+    )
 }
 
 fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
@@ -372,7 +375,10 @@ fn summary(streaming: bool, scan_off: bool, power: bool) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    Some(format!("radio tuning: {} (restored on exit)", parts.join(", ")))
+    Some(format!(
+        "radio tuning: {} (restored on exit)",
+        parts.join(", ")
+    ))
 }
 
 /// The radio is tuned until this is dropped.
@@ -482,9 +488,8 @@ mod win {
             let mut handle = HANDLE::default();
             // SAFETY: both out-pointers are valid for writes; the handle is
             // closed by `close`.
-            let code = unsafe {
-                WlanOpenHandle(WLAN_CLIENT_VERSION, None, &mut negotiated, &mut handle)
-            };
+            let code =
+                unsafe { WlanOpenHandle(WLAN_CLIENT_VERSION, None, &mut negotiated, &mut handle) };
             check(code, "WlanOpenHandle")?;
             Ok(WlanHandle(handle))
         }
