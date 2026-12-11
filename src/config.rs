@@ -736,7 +736,9 @@ mod tests {
     fn mobile_hotspot_needs_the_windows_subnet() {
         let network = "[network]\nsubnet = \"10.5.0.0/16\"\ndhcp_range_start = \"10.5.1.10\"\n\
                        dhcp_range_end = \"10.5.1.200\"\nlease_hours = 1\n";
-        let err = Config::parse(&with_network(network)).unwrap_err().to_string();
+        let err = Config::parse(&with_network(network))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("192.168.137.0/24"), "{err}");
         assert!(err.contains("wifi-direct"), "{err}");
         let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));

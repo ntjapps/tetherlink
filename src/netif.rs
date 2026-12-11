@@ -111,8 +111,7 @@ pub async fn wait_for_hotspot_adapter(
                 return Ok(adapter.clone());
             }
         }
-        let without_address_ok =
-            address.is_none() || Instant::now() >= accept_without_address_from;
+        let without_address_ok = address.is_none() || Instant::now() >= accept_without_address_from;
         let picked = pick_new_hotspot_adapter(before, &now)
             .filter(|_| without_address_ok)
             .or_else(|| {

@@ -279,10 +279,13 @@ mod win {
                 Ok(false) => debug!("Mobile Hotspot has no automatic band"),
                 Err(e) => debug!("Mobile Hotspot band not available: {e}"),
             }
-            timeout(OPERATION_TIMEOUT, manager.ConfigureAccessPointAsync(&config)?)
-                .await
-                .context("timed out configuring Mobile Hotspot")?
-                .context("configuring Mobile Hotspot")?;
+            timeout(
+                OPERATION_TIMEOUT,
+                manager.ConfigureAccessPointAsync(&config)?,
+            )
+            .await
+            .context("timed out configuring Mobile Hotspot")?
+            .context("configuring Mobile Hotspot")?;
 
             let timeout_disabled = disable_idle_timeout();
             let started = run(manager.StartTetheringAsync()?, "starting Mobile Hotspot").await;
@@ -501,7 +504,10 @@ mod tests {
     fn nothing_to_share_is_a_clear_error() {
         let all = [blocked("WARP", true), blocked("Ethernet", false)];
         let message = choose(&all, None).unwrap_err().to_string();
-        assert!(message.contains("WARP (disabled by the system)"), "{message}");
+        assert!(
+            message.contains("WARP (disabled by the system)"),
+            "{message}"
+        );
         assert!(message.contains("Ethernet"), "{message}");
         let message = choose(&[], None).unwrap_err().to_string();
         assert!(message.contains("no network connection"), "{message}");
