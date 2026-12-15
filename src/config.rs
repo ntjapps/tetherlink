@@ -55,8 +55,10 @@ pub struct Hotspot {
     /// How the access point is created.
     #[serde(default)]
     pub method: HotspotMethod,
-    /// With `mobile-hotspot`: the name of the network connection to share
-    /// from, instead of choosing one automatically.
+    /// The name of the network connection to share (as Settings > Network
+    /// shows it). The clients' traffic leaves through it, whatever Windows
+    /// would route it through; with `mobile-hotspot` Windows also shares it
+    /// when it can. None: the connection Windows uses for the internet.
     #[serde(default)]
     pub share_from: Option<String>,
 }

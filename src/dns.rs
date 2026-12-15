@@ -4,16 +4,15 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use tokio::{
-    net::{TcpStream, UdpSocket},
-    time::timeout,
-};
+use tokio::{net::TcpStream, time::timeout};
 use tracing::debug;
+
+use crate::egress::{self, Egress};
 
 /// How long the list of servers is reused before it is read from the system again.
 const REFRESH_AFTER: Duration = Duration::from_secs(30);
@@ -34,6 +33,7 @@ pub struct Dns {
     source: ServerSource,
     cache: Mutex<Option<(Instant, Arc<[IpAddr]>)>>,
     port: u16,
+    egress: Option<Egress>,
 }
 
 impl Dns {
@@ -44,7 +44,14 @@ impl Dns {
             source: Box::new(source),
             cache: Mutex::new(None),
             port: DNS_PORT,
+            egress: None,
         }
+    }
+
+    /// Ask the servers through `egress` (see `egress`).
+    pub fn with_egress(mut self, egress: Option<Egress>) -> Self {
+        self.egress = egress;
+        self
     }
 
     #[cfg(test)]
@@ -84,7 +91,7 @@ impl Dns {
             return None;
         }
         for &server in self.servers().iter() {
-            match ask(SocketAddr::new(server, self.port), query).await {
+            match ask(self.egress, SocketAddr::new(server, self.port), query).await {
                 Ok(reply) if reply.len() <= max_reply => return Some(reply),
                 Ok(_) => return truncated_reply(query),
                 Err(e) => debug!(%server, "DNS server did not answer: {e}"),
@@ -102,10 +109,9 @@ impl Dns {
         let mut last = io::Error::other("no DNS server reachable");
         for &server in servers.iter() {
             let addr = SocketAddr::new(server, self.port);
-            match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = io::ErrorKind::TimedOut.into(),
+            match egress::connect_tcp(self.egress, addr, TCP_CONNECT_TIMEOUT).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e,
             }
             debug!(%server, "could not connect to DNS server: {last}");
         }
@@ -114,12 +120,8 @@ impl Dns {
 }
 
 /// Send `query` to `server` and wait for a reply with the same message id.
-async fn ask(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-    let local: SocketAddr = match server {
-        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let socket = UdpSocket::bind(local).await?;
+async fn ask(egress: Option<Egress>, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    let socket = egress::bind_udp(egress, server.is_ipv6())?;
     socket.connect(server).await?;
     socket.send(query).await?;
     let mut buffer = vec![0u8; REPLY_BUFFER];
@@ -220,21 +222,27 @@ pub fn select_servers(
     servers
 }
 
-/// The DNS servers this PC uses, read from the system.
-pub fn system_servers(hotspot_if: u32, hotspot_gateway: Ipv4Addr) -> Vec<IpAddr> {
+/// The DNS servers this PC uses, read from the system. Those of `preferred_if`
+/// (the shared connection, when one is chosen) come first, otherwise those of
+/// the interface the default route uses.
+pub fn system_servers(
+    hotspot_if: u32,
+    hotspot_gateway: Ipv4Addr,
+    preferred_if: Option<u32>,
+) -> Vec<IpAddr> {
     #[cfg(windows)]
     {
         let adapters = win::read_adapters();
         select_servers(
             &adapters,
-            win::default_route_interface(),
+            preferred_if.or_else(win::default_route_interface),
             hotspot_if,
             hotspot_gateway,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (hotspot_if, hotspot_gateway);
+        let _ = (hotspot_if, hotspot_gateway, preferred_if);
         Vec::new()
     }
 }
@@ -346,6 +354,8 @@ mod win {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::UdpSocket;
 
     use super::*;
 

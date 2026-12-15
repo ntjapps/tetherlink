@@ -90,35 +90,69 @@ pub struct Candidate {
     pub is_internet: bool,
     pub level: Level,
     pub tethering: Tethering,
+    /// LUID of the network adapter the connection uses, when known.
+    pub luid: Option<u64>,
+}
+
+impl Candidate {
+    /// Whether Mobile Hotspot itself may share this connection.
+    pub fn can_tether(&self) -> bool {
+        self.tethering == Tethering::Enabled
+    }
+
+    /// Whether the connection is up at all.
+    pub fn connected(&self) -> bool {
+        self.level != Level::None
+    }
+}
+
+/// The PC's network connections, the internet one first. The GUI offers
+/// these as what to share.
+pub fn connections() -> Result<Vec<Candidate>> {
+    #[cfg(windows)]
+    {
+        win::connections()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// The connection named `name` (ignoring case), or an error that lists the
+/// connections there are.
+pub fn find<'a>(candidates: &'a [Candidate], name: &str) -> Result<&'a Candidate> {
+    match candidates
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+    {
+        Some(candidate) => Ok(candidate),
+        None => bail!(
+            "hotspot.share_from \"{name}\" is not a network connection of this PC (found: {})",
+            names(candidates)
+        ),
+    }
 }
 
 /// Choose the connection to share, as an index into `candidates`.
 ///
-/// With `share_from` that connection (by name, ignoring case) or an error.
+/// With `share_from` that connection (by name, ignoring case; an unknown name
+/// is an error). If Mobile Hotspot may not share it (a VPN, a tunnel, a
+/// phone's USB tethering), it is still what the clients' traffic leaves
+/// through, since tetherlink relays that itself: Mobile Hotspot is then
+/// started on another connection, chosen as without `share_from`.
 /// Otherwise the connection Windows uses for the internet if it can be shared
 /// (VPN and tunnel adapters such as WARP often are that connection but cannot
 /// be), else the first connected one that can.
 pub fn choose(candidates: &[Candidate], share_from: Option<&str>) -> Result<usize> {
     if let Some(wanted) = share_from {
-        let found = candidates
+        find(candidates, wanted)?;
+        if let Some(index) = candidates
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(wanted));
-        let Some(index) = found else {
-            bail!(
-                "hotspot.share_from \"{wanted}\" is not a network connection of this PC \
-                 (found: {})",
-                names(candidates)
-            );
-        };
-        let candidate = &candidates[index];
-        if candidate.tethering != Tethering::Enabled {
-            bail!(
-                "Mobile Hotspot cannot share \"{}\": {}",
-                candidate.name,
-                candidate.tethering.reason()
-            );
+            .position(|c| c.name.eq_ignore_ascii_case(wanted) && c.can_tether())
+        {
+            return Ok(index);
         }
-        return Ok(index);
     }
     let internet = (0..candidates.len()).filter(|&i| candidates[i].is_internet);
     let others = (0..candidates.len())
@@ -250,7 +284,14 @@ mod win {
             let candidates: Vec<Candidate> = profiles.iter().map(|(c, _)| c.clone()).collect();
             let index = choose(&candidates, share_from)?;
             let (chosen, profile) = &profiles[index];
-            if chosen.is_internet {
+            let forced = share_from.is_some_and(|wanted| chosen.name.eq_ignore_ascii_case(wanted));
+            if let Some(wanted) = share_from.filter(|_| !forced) {
+                info!(
+                    connection = %chosen.name,
+                    "Mobile Hotspot cannot share \"{wanted}\" itself; it runs on this connection \
+                     and tetherlink sends the clients' traffic through \"{wanted}\""
+                );
+            } else if chosen.is_internet || forced {
                 info!(connection = %chosen.name, "Mobile Hotspot shares this connection");
             } else {
                 info!(
@@ -387,6 +428,13 @@ mod win {
         bail!("{}", failure_message(status.0, &additional))
     }
 
+    pub(super) fn connections() -> Result<Vec<Candidate>> {
+        // SAFETY: plain COM/WinRT initialisation call with a valid flag; an
+        // error means the thread was initialised already, which is fine.
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        Ok(profiles()?.into_iter().map(|(c, _)| c).collect())
+    }
+
     /// Every connection profile, the internet one first, with what is known of
     /// it. Nothing here fails the whole list: a profile whose properties
     /// cannot be read is described with what could be.
@@ -426,7 +474,20 @@ mod win {
             is_internet,
             level,
             tethering,
+            luid: adapter_luid(profile),
         }
+    }
+
+    fn adapter_luid(profile: &ConnectionProfile) -> Option<u64> {
+        use windows::Win32::NetworkManagement::{
+            IpHelper::ConvertInterfaceGuidToLuid, Ndis::NET_LUID_LH,
+        };
+        let guid = profile.NetworkAdapter().ok()?.NetworkAdapterId().ok()?;
+        let mut luid = NET_LUID_LH::default();
+        // SAFETY: both pointers are valid for the call.
+        let rc = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) };
+        // SAFETY: every bit pattern of the union is a valid u64.
+        rc.is_ok().then_some(unsafe { luid.Value })
     }
 }
 
@@ -462,6 +523,7 @@ mod tests {
             is_internet,
             level,
             tethering,
+            luid: None,
         }
     }
 
@@ -524,14 +586,23 @@ mod tests {
     }
 
     #[test]
-    fn share_from_reports_unknown_and_unshareable_connections() {
+    fn share_from_reports_unknown_connections() {
         let all = [wifi("Home Wi-Fi", true), blocked("WARP", false)];
         let message = choose(&all, Some("Cafe")).unwrap_err().to_string();
         assert!(message.contains("\"Cafe\""), "{message}");
         assert!(message.contains("Home Wi-Fi, WARP"), "{message}");
-        let message = choose(&all, Some("warp")).unwrap_err().to_string();
-        assert!(message.contains("cannot share \"WARP\""), "{message}");
-        assert!(message.contains("disabled by the system"), "{message}");
+        assert!(find(&all, "cafe").is_err());
+        assert_eq!(find(&all, "warp").unwrap().name, "WARP");
+    }
+
+    #[test]
+    fn an_unshareable_share_from_runs_mobile_hotspot_on_another_connection() {
+        // tetherlink relays through WARP itself; Mobile Hotspot needs some
+        // connection it may share to start at all.
+        let all = [wifi("Home Wi-Fi", false), blocked("WARP", true)];
+        assert_eq!(choose(&all, Some("warp")).unwrap(), 0);
+        let nothing = [blocked("WARP", true)];
+        assert!(choose(&nothing, Some("WARP")).is_err());
     }
 
     #[test]

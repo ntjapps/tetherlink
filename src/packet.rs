@@ -13,6 +13,7 @@ const UDP_HEADER: usize = 8;
 const ICMP_HEADER: usize = 8;
 const TTL: u8 = 128;
 const FLAG_DONT_FRAGMENT: u16 = 0x4000;
+const FLAG_MORE_FRAGMENTS: u16 = 0x2000;
 /// More-fragments flag and the 13-bit fragment offset.
 const FRAGMENT_BITS: u16 = 0x3fff;
 
@@ -163,6 +164,49 @@ pub fn build_udp(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> Vec<u8
     }
     packet[26..28].copy_from_slice(&udp_sum.to_be_bytes());
     packet
+}
+
+/// One UDP datagram as the IPv4 packets that carry it on a link of `mtu`
+/// bytes: a single packet (with Don't Fragment set, as `build_udp`) when it
+/// fits, otherwise fragments sharing the identification `ident`. A datagram
+/// larger than IPv4 allows gives no packets.
+pub fn build_udp_packets(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    payload: &[u8],
+    mtu: usize,
+    ident: u16,
+) -> Vec<Vec<u8>> {
+    let whole = build_udp(src, dst, payload);
+    if whole.len() <= mtu {
+        return vec![whole];
+    }
+    if whole.len() > usize::from(u16::MAX) || mtu < IPV4_MIN_HEADER + 8 {
+        return Vec::new();
+    }
+    // Every fragment but the last carries a multiple of 8 bytes.
+    let chunk = (mtu - IPV4_MIN_HEADER) & !7;
+    let segment = &whole[IPV4_MIN_HEADER..];
+    let mut packets = Vec::with_capacity(segment.len().div_ceil(chunk));
+    let mut offset = 0;
+    while offset < segment.len() {
+        let end = (offset + chunk).min(segment.len());
+        let more = end < segment.len();
+        let total = IPV4_MIN_HEADER + end - offset;
+        let mut packet = Vec::with_capacity(total);
+        packet.extend_from_slice(&whole[..IPV4_MIN_HEADER]);
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(&ident.to_be_bytes());
+        let flags = if more { FLAG_MORE_FRAGMENTS } else { 0 } | (offset / 8) as u16;
+        packet[6..8].copy_from_slice(&flags.to_be_bytes());
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let sum = checksum(&[&packet[..IPV4_MIN_HEADER]]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet.extend_from_slice(&segment[offset..end]);
+        packets.push(packet);
+        offset = end;
+    }
+    packets
 }
 
 /// Recompute the IPv4 header checksum and the TCP/UDP checksum of a captured
@@ -329,6 +373,43 @@ mod tests {
             .calc_checksum_ipv4_raw(GW.octets(), [255; 4], &payload)
             .unwrap();
         assert_eq!(udp.checksum(), expected);
+    }
+
+    #[test]
+    fn small_udp_datagrams_are_one_packet() {
+        let src = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 3478);
+        let dst = SocketAddrV4::new(CLIENT, 50000);
+        let packets = build_udp_packets(src, dst, &[1; 1472], 1500, 7);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0], build_udp(src, dst, &[1; 1472]));
+    }
+
+    #[test]
+    fn large_udp_datagrams_are_fragmented_and_reassemble() {
+        let src = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 3478);
+        let dst = SocketAddrV4::new(CLIENT, 50000);
+        let payload: Vec<u8> = (0..4000u32).map(|i| (i * 7) as u8).collect();
+        let packets = build_udp_packets(src, dst, &payload, 1500, 0x4242);
+        assert_eq!(packets.len(), 3);
+        let mut segment = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            assert!(packet.len() <= 1500);
+            assert_eq!(checksum(&[&packet[..20]]), 0);
+            assert_eq!(&packet[4..6], &[0x42, 0x42]);
+            let ip = parse_ipv4(packet).unwrap();
+            assert!(ip.fragment);
+            let flags = u16::from_be_bytes([packet[6], packet[7]]);
+            assert_eq!(flags & FLAG_DONT_FRAGMENT, 0);
+            assert_eq!(flags & FLAG_MORE_FRAGMENTS != 0, i < 2);
+            assert_eq!(usize::from(flags & 0x1fff) * 8, segment.len());
+            segment.extend_from_slice(ip.payload);
+        }
+        // The pieces put together are the original datagram, checksum included.
+        let whole = build_udp(src, dst, &payload);
+        assert_eq!(segment, whole[20..]);
+        assert_eq!(udp_payload(&segment).unwrap(), payload.as_slice());
+        // Too large for IPv4.
+        assert!(build_udp_packets(src, dst, &[0; 65_510], 1500, 1).is_empty());
     }
 
     #[test]

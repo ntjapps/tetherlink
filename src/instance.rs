@@ -141,8 +141,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn nothing_is_locked_off_windows() {
-        let first = acquire(Kind::Engine).unwrap();
+        let _first = acquire(Kind::Engine).unwrap();
         assert!(acquire(Kind::Engine).is_ok());
-        drop(first);
     }
 }
