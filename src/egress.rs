@@ -60,6 +60,7 @@ pub fn bind_udp(egress: Option<Egress>, ipv6: bool) -> io::Result<UdpSocket> {
         pin(&socket, egress, ipv6)?;
     }
     quiet_connection_resets(&socket);
+    enlarge_buffers(&socket);
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket)
 }
@@ -126,6 +127,32 @@ fn quiet_connection_resets(socket: &std::net::UdpSocket) {
 
 #[cfg(not(windows))]
 fn quiet_connection_resets(_socket: &std::net::UdpSocket) {}
+
+/// Socket buffers of a relayed UDP socket. Windows' default receive buffer is
+/// small: a burst of datagrams arriving while the relay task is busy
+/// injecting the previous ones overflowed it, and Windows dropped the rest
+/// silently (packet loss in speed tests, games and calls).
+const UDP_RECV_BUFFER: u32 = 4 * 1024 * 1024;
+const UDP_SEND_BUFFER: u32 = 1024 * 1024;
+
+#[cfg(windows)]
+fn enlarge_buffers(socket: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+    };
+    let raw = SOCKET(socket.as_raw_socket() as usize);
+    for (option, size) in [(SO_RCVBUF, UDP_RECV_BUFFER), (SO_SNDBUF, UDP_SEND_BUFFER)] {
+        // SAFETY: the socket is open; the value is a 4-byte int. Best effort:
+        // a refusal keeps Windows' default.
+        let _ = unsafe { setsockopt(raw, SOL_SOCKET, option, Some(&size.to_ne_bytes())) };
+    }
+}
+
+#[cfg(not(windows))]
+fn enlarge_buffers(_socket: &std::net::UdpSocket) {
+    let _ = (UDP_RECV_BUFFER, UDP_SEND_BUFFER);
+}
 
 #[cfg(test)]
 mod tests {

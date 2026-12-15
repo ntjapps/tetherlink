@@ -292,9 +292,13 @@ none, it creates one with a randomly generated passphrase.
   press Show. Copy puts the passphrase on the clipboard, where other programs
   and the clipboard history can read it. While the hotspot runs this shows what
   it was started with; settings saved since apply the next time it starts.
-- Devices: address, MAC address and host name (when the device was given an
-  address by tetherlink), bytes sent and received and open flows per device,
-  refreshed every second. A device counts as connected while it has had
+- Devices: the current download and upload speed of all devices together
+  (and the highest of this run), then per device its address, MAC address and
+  host name (when the device was given an address by tetherlink), current
+  download and upload speed, bytes received and sent and open flows,
+  refreshed every second. Speeds are in bits per second, averaged over the
+  last few seconds; they measure what the devices actually use, not the
+  connection's capacity. A device counts as connected while it has had
   traffic in the last minute or was given or renewed an address during this
   run.
 - Settings: network name, passphrase, hotspot method, capture mode and the

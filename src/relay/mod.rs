@@ -638,6 +638,9 @@ impl Relay {
             s.flows.total(),
             self.udp.len(),
         );
+        if let Some(losses) = s.counters.losses() {
+            info!("  details: {losses}");
+        }
         for line in stats::client_lines(&s.clients.snapshot(), |ip| s.flows.active(ip)) {
             info!("  {line}");
         }

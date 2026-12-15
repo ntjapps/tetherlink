@@ -28,5 +28,6 @@ mod ping;
 mod radio;
 mod relay;
 pub mod settings;
+pub mod speed;
 pub mod start;
 pub mod status;

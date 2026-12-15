@@ -90,6 +90,30 @@ impl Counters {
         .sum()
     }
 
+    /// The counters that are not zero among those that explain lost or
+    /// refused traffic, for the periodic info line; None when all are zero.
+    pub fn losses(&self) -> Option<String> {
+        let items = [
+            ("udp_queue_full", &self.udp_queue_full),
+            ("udp_send_failed", &self.udp_send_failed),
+            ("udp_filtered", &self.udp_filtered),
+            ("flow_limit", &self.flow_limit),
+            ("tcp_connect_failed", &self.tcp_connect_failed),
+            ("dropped_malformed", &self.drop_malformed),
+            ("dropped_oversize", &self.drop_oversize),
+            ("dropped_source", &self.drop_source),
+            ("dropped_not_leased", &self.drop_not_leased),
+            ("dropped_blocked_destination", &self.drop_blocked),
+            ("dropped_protocol", &self.drop_protocol),
+        ];
+        let shown: Vec<String> = items
+            .iter()
+            .filter(|(_, c)| c.get() > 0)
+            .map(|(name, c)| format!("{name}={}", c.get()))
+            .collect();
+        (!shown.is_empty()).then(|| shown.join(" "))
+    }
+
     /// The breakdown logged at debug level.
     pub fn breakdown(&self) -> String {
         format!(
@@ -270,6 +294,19 @@ mod tests {
         assert!(text.contains("captured=1"), "{text}");
         assert!(text.contains("not_leased=2"), "{text}");
         assert!(text.contains("fragment=1"), "{text}");
+    }
+
+    #[test]
+    fn losses_list_only_nonzero_counters() {
+        let counters = Counters::default();
+        assert_eq!(counters.losses(), None);
+        counters.udp_queue_full.bump();
+        counters.dropped(Reason::BlockedDestination).bump();
+        counters.dropped(Reason::BlockedDestination).bump();
+        assert_eq!(
+            counters.losses().as_deref(),
+            Some("udp_queue_full=1 dropped_blocked_destination=2")
+        );
     }
 
     #[test]
