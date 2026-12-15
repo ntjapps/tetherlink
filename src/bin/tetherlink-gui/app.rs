@@ -21,6 +21,7 @@ use tetherlink::{
     logbuf::LogBuffer,
     mobile_hotspot::{self, Candidate},
     settings::Settings,
+    speed::{human_speed, SpeedMeter},
     status::{human_bytes, ClientRow, Phase, Snapshot, StatusHandle},
 };
 
@@ -70,6 +71,8 @@ pub struct App {
     /// may take a moment); its answer arrives here.
     connections_rx: Option<mpsc::Receiver<Result<Vec<Candidate>, String>>>,
     connections_error: Option<String>,
+    /// Upload and download speed, from the byte counters of each refresh.
+    speed: SpeedMeter,
     /// The log lines on screen, and how many had been logged by then.
     shown_log: Vec<String>,
     shown_log_pushed: u64,
@@ -122,6 +125,7 @@ impl App {
             connections: Vec::new(),
             connections_rx: None,
             connections_error: None,
+            speed: SpeedMeter::default(),
         };
         app.refresh_connections();
         app
@@ -328,6 +332,22 @@ impl App {
                 ));
             }
         });
+        if snapshot.phase == Phase::Running {
+            let (now, peak) = (self.speed.total(), self.speed.peak());
+            ui.horizontal(|ui| {
+                ui.label("Download");
+                ui.label(RichText::new(human_speed(now.down)).strong().color(GREEN));
+                ui.add_space(12.0);
+                ui.label("Upload");
+                ui.label(RichText::new(human_speed(now.up)).strong().color(AMBER));
+                ui.add_space(12.0);
+                ui.weak(format!(
+                    "peak {} down, {} up",
+                    human_speed(peak.down),
+                    human_speed(peak.up)
+                ));
+            });
+        }
         if snapshot.clients.is_empty() {
             let text = if snapshot.phase == Phase::Running {
                 "No devices connected yet."
@@ -339,15 +359,25 @@ impl App {
         }
         egui::Grid::new("devices")
             .striped(true)
-            .num_columns(6)
+            .num_columns(8)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
-                for title in ["IP", "MAC", "Hostname", "Up", "Down", "Flows"] {
+                let titles = [
+                    "IP",
+                    "MAC",
+                    "Hostname",
+                    "Download",
+                    "Upload",
+                    "Total down",
+                    "Total up",
+                    "Flows",
+                ];
+                for title in titles {
                     ui.strong(title);
                 }
                 ui.end_row();
                 for row in &snapshot.clients {
-                    device_row(ui, row);
+                    device_row(ui, row, &self.speed);
                 }
             });
     }
@@ -464,6 +494,7 @@ impl eframe::App for App {
         self.handle_close(ctx);
         let snapshot = self.status.snapshot();
         self.track_run(&snapshot.phase);
+        self.speed.update(&snapshot, Instant::now());
         if let Some(tray) = &mut self.tray {
             tray.show(&snapshot);
         }
@@ -624,10 +655,13 @@ fn share_hint(form: &Settings, connections: &[Candidate]) -> Option<&'static str
     )
 }
 
-fn device_row(ui: &mut egui::Ui, row: &ClientRow) {
+fn device_row(ui: &mut egui::Ui, row: &ClientRow, speed: &SpeedMeter) {
+    let current = speed.client(row.ip);
     ui.monospace(row.ip.to_string());
     ui.monospace(row.mac.as_deref().unwrap_or("-"));
     ui.label(row.hostname.as_deref().unwrap_or("-"));
+    ui.label(human_speed(current.down));
+    ui.label(human_speed(current.up));
     ui.label(human_bytes(row.up_bytes));
     ui.label(human_bytes(row.down_bytes));
     ui.label(row.active_flows.to_string());
