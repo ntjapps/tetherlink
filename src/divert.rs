@@ -264,6 +264,17 @@ mod win {
         unsafe extern "C" fn(*mut c_void, *const c_void, u32, *mut u32, *const Address) -> i32;
     type ShutdownFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
     type CloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
+    type SetParamFn = unsafe extern "C" fn(*mut c_void, i32, u64) -> i32;
+
+    /// `WINDIVERT_PARAM_QUEUE_LENGTH` and `WINDIVERT_PARAM_QUEUE_SIZE`, and
+    /// the largest values WinDivert 2.2 accepts. The driver keeps captured
+    /// packets in this queue until tetherlink reads them; the defaults (4096
+    /// packets, 4 MiB) can fill during a burst, and the driver then drops
+    /// packets without anyone seeing it.
+    const PARAM_QUEUE_LENGTH: i32 = 0;
+    const PARAM_QUEUE_SIZE: i32 = 2;
+    const QUEUE_LENGTH_MAX: u64 = 16_384;
+    const QUEUE_SIZE_MAX: u64 = 32 * 1024 * 1024;
 
     /// What `GetProcAddress` returns, before it is given its real signature.
     type Proc = unsafe extern "system" fn() -> isize;
@@ -275,6 +286,8 @@ mod win {
         send: SendFn,
         shutdown: ShutdownFn,
         close: CloseFn,
+        /// Optional: only used to enlarge the driver's queue.
+        set_param: Option<SetParamFn>,
     }
 
     fn api() -> Result<&'static Api> {
@@ -330,6 +343,9 @@ mod win {
                 send: std::mem::transmute::<Proc, SendFn>(symbol(b"WinDivertSend\0")?),
                 shutdown: std::mem::transmute::<Proc, ShutdownFn>(symbol(b"WinDivertShutdown\0")?),
                 close: std::mem::transmute::<Proc, CloseFn>(symbol(b"WinDivertClose\0")?),
+                set_param: symbol(b"WinDivertSetParam\0")
+                    .ok()
+                    .map(|proc| std::mem::transmute::<Proc, SetParamFn>(proc)),
             })
         }
     }
@@ -359,6 +375,19 @@ mod win {
                 );
             }
             debug!(%filter, "{name} layer capture filter");
+            if let Some(set_param) = api.set_param {
+                for (param, value) in [
+                    (PARAM_QUEUE_LENGTH, QUEUE_LENGTH_MAX),
+                    (PARAM_QUEUE_SIZE, QUEUE_SIZE_MAX),
+                ] {
+                    // SAFETY: `raw` is the handle just opened; the parameter
+                    // ids and values are within WinDivert 2.2's ranges.
+                    if unsafe { set_param(raw, param, value) } == 0 {
+                        let error = io::Error::last_os_error();
+                        warn!("could not enlarge the {name} layer capture queue: {error}");
+                    }
+                }
+            }
             Ok(Self { raw, api })
         }
 
