@@ -14,10 +14,13 @@ use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     task::JoinSet,
-    time::{timeout, Instant},
+    time::Instant,
 };
 
-use crate::dns::Dns;
+use crate::{
+    dns::Dns,
+    egress::{self, Egress},
+};
 
 /// How long connecting to the destination may take.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,14 +124,9 @@ impl Drop for FlowPermit {
     }
 }
 
-/// Open the connection to `dst` from this PC.
-pub async fn connect_tcp(dst: SocketAddr) -> io::Result<TcpStream> {
-    let server = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(dst))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-    // Best effort: small writes should not wait for more data.
-    let _ = server.set_nodelay(true);
-    Ok(server)
+/// Open the connection to `dst` from this PC, through `egress` if given.
+pub async fn connect_tcp(egress: Option<Egress>, dst: SocketAddr) -> io::Result<TcpStream> {
+    egress::connect_tcp(egress, dst, TCP_CONNECT_TIMEOUT).await
 }
 
 /// Pass data both ways until both sides are done; a half-close on one side is
@@ -194,7 +192,7 @@ where
 }
 
 /// Errors a connected UDP socket reports after an ICMP error for an earlier datagram.
-fn is_icmp_feedback(e: &io::Error) -> bool {
+pub fn is_icmp_feedback(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
@@ -252,6 +250,7 @@ mod tests {
     use tokio::{
         io::duplex,
         net::{TcpListener, UdpSocket},
+        time::timeout,
     };
 
     use super::*;
@@ -317,7 +316,7 @@ mod tests {
         });
         let (mut client, mut stack_side) = duplex(4096);
         let flow = tokio::spawn(async move {
-            let mut server = connect_tcp(dst).await?;
+            let mut server = connect_tcp(None, dst).await?;
             pipe(&mut stack_side, &mut server).await
         });
         client.write_all(b"hello relay").await.unwrap();
@@ -334,7 +333,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let dst = listener.local_addr().unwrap();
         drop(listener);
-        let err = connect_tcp(dst).await.unwrap_err();
+        let err = connect_tcp(None, dst).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 

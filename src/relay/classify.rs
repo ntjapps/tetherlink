@@ -32,7 +32,6 @@ pub enum Reason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Tcp,
-    Udp,
     /// TCP or UDP port 53, whatever the destination.
     Dns,
     /// ICMP, to the gateway or another host.
@@ -44,6 +43,9 @@ pub enum Action {
     /// A DHCP message for tetherlink's DHCP server.
     Dhcp,
     Stack(Kind),
+    /// A UDP datagram (not DNS) for the relay's own UDP translation, which
+    /// does not go through the stack and so is not limited to one packet.
+    Udp,
     Drop(Reason),
 }
 
@@ -93,16 +95,18 @@ impl Rules {
         if ip.fragment {
             return Action::Drop(Reason::Fragment);
         }
-        if packet.len() > self.mtu {
-            return Action::Drop(Reason::Oversize);
-        }
+        // Only what goes to the stack is limited to one packet: reassembled
+        // UDP datagrams may be larger.
+        let oversize = packet.len() > self.mtu;
         if ip.protocol == PROTO_UDP
             && layer == Layer::Network
             && self.dhcp == DhcpMode::Tetherlink
             && packet::dst_port(ip.payload) == Some(DHCP_SERVER_PORT)
         {
             let plausible = ip.src.is_unspecified() || self.subnet.contains(ip.src);
-            return if plausible && ip.src != self.gateway {
+            return if oversize {
+                Action::Drop(Reason::Oversize)
+            } else if plausible && ip.src != self.gateway {
                 Action::Dhcp
             } else {
                 Action::Drop(Reason::BadSource)
@@ -116,18 +120,23 @@ impl Rules {
         }
         match ip.protocol {
             PROTO_TCP | PROTO_UDP => {
-                if packet::dst_port(ip.payload) == Some(DNS_PORT) {
-                    Action::Stack(Kind::Dns)
-                } else if self.flow_denied(ip.dst) {
+                let dns = packet::dst_port(ip.payload) == Some(DNS_PORT);
+                if !dns && self.flow_denied(ip.dst) {
                     Action::Drop(Reason::BlockedDestination)
-                } else if ip.protocol == PROTO_TCP {
-                    Action::Stack(Kind::Tcp)
+                } else if ip.protocol == PROTO_UDP && !dns {
+                    Action::Udp
+                } else if oversize {
+                    Action::Drop(Reason::Oversize)
+                } else if dns {
+                    Action::Stack(Kind::Dns)
                 } else {
-                    Action::Stack(Kind::Udp)
+                    Action::Stack(Kind::Tcp)
                 }
             }
             PROTO_ICMP => {
-                if ip.dst == self.gateway {
+                if oversize {
+                    Action::Drop(Reason::Oversize)
+                } else if ip.dst == self.gateway {
                     Action::Stack(Kind::Icmp)
                 } else if self.echo_denied(ip.dst) {
                     Action::Drop(Reason::BlockedDestination)
@@ -224,7 +233,7 @@ mod tests {
                 &udp(CLIENT, [93, 184, 216, 34], 443, b"quic"),
                 all
             ),
-            Action::Stack(Kind::Udp)
+            Action::Udp
         );
         assert_eq!(
             r.classify(Layer::Network, &icmp(CLIENT, [198, 51, 100, 7]), all),
@@ -399,17 +408,26 @@ mod tests {
             Action::Drop(Reason::Fragment)
         );
 
-        let big = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1500]);
+        let mut big = Vec::new();
+        PacketBuilder::ipv4(CLIENT, [198, 51, 100, 7], 64)
+            .tcp(40000, 443, 1, 1000)
+            .write(&mut big, &[0; 1500])
+            .unwrap();
         assert_eq!(
             r.classify(Layer::Network, &big, all),
             Action::Drop(Reason::Oversize)
         );
+        let big_dns = udp(CLIENT, [198, 51, 100, 7], 53, &[0; 1500]);
+        assert_eq!(
+            r.classify(Layer::Network, &big_dns, all),
+            Action::Drop(Reason::Oversize)
+        );
+        // A (reassembled) UDP datagram larger than one packet is relayed.
+        let big_udp = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1500]);
+        assert_eq!(r.classify(Layer::Network, &big_udp, all), Action::Udp);
         let fits = udp(CLIENT, [198, 51, 100, 7], 443, &[0; 1472]);
         assert_eq!(fits.len(), 1500);
-        assert_eq!(
-            r.classify(Layer::Network, &fits, all),
-            Action::Stack(Kind::Udp)
-        );
+        assert_eq!(r.classify(Layer::Network, &fits, all), Action::Udp);
 
         let mut gre = udp(CLIENT, [198, 51, 100, 7], 443, b"x");
         gre[9] = 47;
@@ -494,10 +512,7 @@ mod tests {
             Action::Dhcp,
             "as in local mode"
         );
-        assert_eq!(
-            r.classify(Layer::Forward, &to_remote, all),
-            Action::Stack(Kind::Udp)
-        );
+        assert_eq!(r.classify(Layer::Forward, &to_remote, all), Action::Udp);
     }
 
     #[test]

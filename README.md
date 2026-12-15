@@ -29,8 +29,13 @@ icon, `tetherlink-gui.exe`) runs the same engine, see [GUI](#gui).
 Packets that devices send on the hotspot network are captured with
 [WinDivert](https://github.com/basil00/WinDivert) (hotspot interface only,
 IPv4 from the hotspot subnet) and terminated in a user-space TCP/IP stack.
-Each TCP connection and UDP flow is then re-created as an ordinary socket of
-the PC, so it follows the PC's normal routing, DNS and network policy.
+Each TCP connection is then re-created as an ordinary socket of the PC, so it
+follows the PC's normal routing, DNS and network policy (or goes out through
+the [shared connection](#shared-connection) you chose). UDP is translated the
+way a home router does it: each device socket gets one socket of the PC,
+whatever it talks to, and answers are let in from any address the device has
+sent to. That keeps games, voice and video calls working that need a
+"moderate" (type 2) NAT rather than a strict one.
 Internet Connection Sharing's NAT is never turned on by tetherlink (with
 `hotspot.method = "mobile-hotspot"` Windows switches ICS on itself; see
 [Hotspot method](#hotspot-method) for why that does not matter). By default
@@ -50,7 +55,12 @@ capture; tetherlink takes every one of them and Windows forwards nothing.
 - Devices cannot reach the PC itself through the relay: addresses of the PC,
   loopback, other hotspot devices, multicast and broadcast are refused. Other
   hosts on the PC's own network are reachable.
-- At most 1024 flows per device and 4096 in total are open at a time.
+- At most 1024 flows per device and 4096 in total are open at a time (a UDP
+  socket of a device counts as one flow, whatever it talks to). An idle TCP
+  connection is closed after 2 hours 4 minutes, an idle UDP one after
+  `udp.idle_timeout_secs`.
+- Fragmented packets from devices are put back together; UDP answers larger
+  than one packet reach the device in fragments.
 
 ## Requirements
 
@@ -139,8 +149,8 @@ aware of the following with `"mobile-hotspot"`:
 - Windows needs a connection it can share. By default the one it uses for the
   internet; if that one cannot be shared (a VPN or WARP adapter, for example),
   the first other connected one that can is used. Which one is logged (by
-  name only). `hotspot.share_from = "<connection name>"` (the name shown in
-  Settings > Network) chooses one yourself.
+  name only). See [Shared connection](#shared-connection) to choose one
+  yourself.
 - `network.subnet` must be `192.168.137.0/24`, the address Windows gives its
   Mobile Hotspot (the default). Use `"wifi-direct"` for another subnet.
 - If the hotspot is turned off in Windows' settings while tetherlink runs, it
@@ -149,6 +159,21 @@ aware of the following with `"mobile-hotspot"`:
 
 If you used a custom `network.subnet` before this setting existed, add
 `method = "wifi-direct"` to `[hotspot]` to keep that behaviour.
+
+### Shared connection
+
+By default the devices' traffic leaves the PC the way Windows routes it: over
+the connection it uses for the internet. To share a particular connection
+instead (a second Wi-Fi adapter, Ethernet, a phone's USB tethering, a VPN),
+pick it under Settings > Shared connection in the GUI, or set
+`hotspot.share_from = "<connection name>"` (the name shown in Settings >
+Network). Every relayed connection, DNS query and ping then leaves through
+that connection (bound to its address and interface), and the DNS servers of
+that connection are asked first. The connection must have an IPv4 address
+when the hotspot starts. With `"mobile-hotspot"` Windows is asked to share it
+too; when it may not (VPNs and tunnels often cannot be shared by Windows),
+Mobile Hotspot runs on another connection and the traffic still leaves
+through the chosen one.
 
 ### DHCP mode
 
@@ -201,10 +226,10 @@ on the same band and channel; devices that only support 2.4 GHz cannot join a
 
 - A TCP connection that cannot be made is shown to the device as a connection
   that opens and closes at once, not as a refusal.
-- UDP replies from the internet larger than one packet (1472 bytes) are
-  dropped; DNS answers that large are cut short and flagged so the device
-  retries over TCP.
-- Packets that Windows delivers split into fragments are not relayed.
+- DNS answers larger than one packet (1472 bytes) are cut short and flagged
+  so the device retries over TCP.
+- Fragmented TCP and ICMP packets larger than one packet once put together
+  are not relayed (devices do not send those in practice).
 
 ### Troubleshooting
 
@@ -216,6 +241,16 @@ not hand those packets to the capture driver on this system. Please open an
 issue with the log, and try `dhcp.mode = "windows"` only if the device does
 not get an address at all. If `capture.mode` is set to `"local"`, set it to
 `"forward"` (the default) first.
+
+If pages keep asking devices to prove they are human (Cloudflare and similar
+checks), games lose their connection or voice calls drop, look at the
+`relay stats` lines in the log: a growing `capture queue overflow` means
+tetherlink could not keep up; set `RUST_LOG=tetherlink=debug` to see the
+UDP counters (`udp_queue_full`, `udp_send_failed`, `udp_filtered`). If the PC
+has more than one connection (Wi-Fi and Ethernet, a VPN), choose the
+[shared connection](#shared-connection) so all traffic leaves through the same
+one: sites that see a device's requests arrive from changing addresses tend to
+ask it to verify again.
 
 If devices drop off the hotspot now and then (a phone reports "IP
 configuration failure" or "no internet" and reconnects or gives up), check
@@ -262,7 +297,9 @@ none, it creates one with a randomly generated passphrase.
   refreshed every second. A device counts as connected while it has had
   traffic in the last minute or was given or renewed an address during this
   run.
-- Settings: network name, passphrase, hotspot method and capture mode. They are checked with
+- Settings: network name, passphrase, hotspot method, capture mode and the
+  [shared connection](#shared-connection) (a list of the PC's network
+  connections; Refresh reads it again). They are checked with
   the same rules as the config file and written into `tetherlink.toml`; all
   other settings and the comments in the file are kept, and a missing file is
   created from the example. The passphrase of the example config is refused.
