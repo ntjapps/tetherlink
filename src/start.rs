@@ -33,9 +33,11 @@ use crate::{
     dhcp::{self, ClientFilter, Engine, Params, Pool},
     divert,
     dns::{self, Dns},
+    egress::Egress,
     forwarding::{self, SystemInterfaces},
     hotspot::{Hotspot, RestartPolicy},
     instance::{self, Kind},
+    mobile_hotspot::{self, Candidate},
     netif, radio,
     relay::{Relay, RelayConfig},
     status::{Phase, StatusHandle},
@@ -98,7 +100,15 @@ fn prepare(
     netif::ensure_elevated()?;
     let instance = instance::acquire(Kind::Engine)?;
     let cfg = Config::load(config_path)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // Several threads: with one, the capture loop, the user-space stack and
+    // every relayed connection shared a single core, and under load the
+    // capture queue overflowed (packets lost, latency spikes in games).
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, 4);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("tetherlink-worker")
         .enable_all()
         .build()
         .context("starting the async runtime")?;
@@ -294,13 +304,31 @@ async fn session(
     // Removes the address again when the session ends.
     let _address = netif::assign_address(&adapter, gateway, subnet.prefix)?;
 
-    let own_addrs = own_addresses(&netif::list_adapters()?, &adapter);
+    let adapters_now = netif::list_adapters()?;
+    let own_addrs = own_addresses(&adapters_now, &adapter);
+    let egress = match cfg.hotspot.share_from.as_deref() {
+        Some(name) => {
+            let egress = resolve_egress(name, &mobile_hotspot::connections()?, &adapters_now)?;
+            info!(
+                connection = name,
+                if_index = egress.if_index,
+                address = %egress.addr,
+                "clients' traffic leaves through this connection"
+            );
+            Some(egress)
+        }
+        None => None,
+    };
     let filters = divert::Filters::new(cfg.capture.mode, adapter.if_index, subnet, cfg.dhcp.mode);
     let (wire, capture) = divert::open(&filters, adapter.if_index)?;
-    let dns = Arc::new(Dns::new({
-        let hotspot_if = adapter.if_index;
-        move || dns::system_servers(hotspot_if, gateway)
-    }));
+    let dns = Arc::new(
+        Dns::new({
+            let hotspot_if = adapter.if_index;
+            let preferred = egress.map(|e| e.if_index);
+            move || dns::system_servers(hotspot_if, gateway, preferred)
+        })
+        .with_egress(egress),
+    );
     info!(
         servers = %dns.servers().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
         "DNS servers clients' queries are forwarded to"
@@ -318,6 +346,7 @@ async fn session(
             capture: cfg.capture.mode,
             udp_idle: Duration::from_secs(cfg.udp.idle_timeout_secs),
             own_addrs,
+            egress,
         },
         dns,
     )?;
@@ -385,6 +414,41 @@ fn own_addresses(
         .filter(|a| a.luid != hotspot.luid)
         .flat_map(|a| a.ipv4.iter().map(|(addr, _)| *addr))
         .collect()
+}
+
+/// The interface and address of the network connection named `name`, which
+/// the relayed traffic is to leave through.
+fn resolve_egress(
+    name: &str,
+    connections: &[Candidate],
+    adapters: &[netif::AdapterInfo],
+) -> Result<Egress> {
+    let connection = mobile_hotspot::find(connections, name)?;
+    let adapter = connection
+        .luid
+        .and_then(|luid| adapters.iter().find(|a| a.luid == luid))
+        .with_context(|| {
+            format!(
+                "the network adapter of \"{}\" was not found",
+                connection.name
+            )
+        })?;
+    let addr = adapter
+        .ipv4
+        .iter()
+        .map(|(addr, _)| *addr)
+        .find(|addr| !addr.is_link_local() && !addr.is_unspecified())
+        .with_context(|| {
+            format!(
+                "\"{}\" has no IPv4 address yet: connect it first, or choose another \
+                 connection to share",
+                connection.name
+            )
+        })?;
+    Ok(Egress {
+        if_index: adapter.if_index,
+        addr,
+    })
 }
 
 /// Everything that asks the process to stop.
@@ -458,6 +522,51 @@ mod tests {
             oper_up: true,
             ipv4: addrs.iter().map(|a| (Ipv4Addr::from(*a), 24)).collect(),
         }
+    }
+
+    fn connection(name: &str, luid: Option<u64>) -> Candidate {
+        Candidate {
+            name: name.into(),
+            is_internet: false,
+            level: mobile_hotspot::Level::Internet,
+            tethering: mobile_hotspot::Tethering::Enabled,
+            luid,
+        }
+    }
+
+    #[test]
+    fn the_shared_connection_is_found_by_name_through_its_adapter() {
+        let adapters = [
+            adapter(7, &[[169, 254, 3, 4], [192, 168, 1, 50]]),
+            adapter(9, &[[10, 0, 0, 2]]),
+            adapter(11, &[]),
+        ];
+        let connections = [
+            connection("Home Wi-Fi", Some(7)),
+            connection("Phone", Some(9)),
+            connection("Cable", Some(11)),
+            connection("Ghost", None),
+        ];
+        let egress = resolve_egress("home wi-fi", &connections, &adapters).unwrap();
+        assert_eq!(
+            egress,
+            Egress {
+                if_index: 7,
+                addr: Ipv4Addr::new(192, 168, 1, 50)
+            }
+        );
+        assert_eq!(
+            resolve_egress("Phone", &connections, &adapters)
+                .unwrap()
+                .addr,
+            Ipv4Addr::new(10, 0, 0, 2)
+        );
+        let err = resolve_egress("Cable", &connections, &adapters).unwrap_err();
+        assert!(err.to_string().contains("no IPv4 address"), "{err}");
+        let err = resolve_egress("Ghost", &connections, &adapters).unwrap_err();
+        assert!(err.to_string().contains("adapter"), "{err}");
+        let err = resolve_egress("Cafe", &connections, &adapters).unwrap_err();
+        assert!(err.to_string().contains("Home Wi-Fi, Phone"), "{err}");
     }
 
     #[test]

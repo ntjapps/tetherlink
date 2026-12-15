@@ -13,9 +13,13 @@ passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters; chang
 #     Needs network.subnet = 192.168.137.0/24, the address Windows gives it.
 #   "wifi-direct": a Wi-Fi Direct access point of tetherlink's own. Any subnet.
 method = "mobile-hotspot"
-# With "mobile-hotspot": the name of the network connection to share from (as
-# shown in Settings > Network). By default the one Windows uses for the
-# internet, or another connected one if that cannot be shared.
+# The network connection to share (its name as shown in Settings > Network, or
+# pick it in the GUI). The devices' traffic then leaves through that connection
+# even if Windows would use another one for the internet (both methods). Left
+# out: whatever Windows uses for the internet. With "mobile-hotspot" Windows
+# also needs a connection it may share itself; if the one chosen here is not
+# (a VPN, WARP, a phone's USB tethering), Mobile Hotspot runs on another one
+# and the traffic still leaves through this one.
 # share_from = "My Wi-Fi"
 # With "wifi-direct": answer Wi-Fi Direct connection requests. Devices that join with the SSID and
 # passphrase do not need this; leave it off unless a device only connects

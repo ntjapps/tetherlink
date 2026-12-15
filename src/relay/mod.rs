@@ -14,8 +14,9 @@
 //! - TCP: connect from this PC to the destination and copy both ways. The
 //!   stack answers the client's SYN itself, so a connection that then fails is
 //!   shown to the client as an immediate close rather than a refusal.
-//! - UDP: one socket per client flow, closed after `udp.idle_timeout_secs`
-//!   without traffic.
+//! - UDP: not through the stack but translated like a home router does it
+//!   (see `udp`): one socket of this PC per client socket, closed after
+//!   `udp.idle_timeout_secs` without traffic.
 //! - DNS (port 53, any destination): queries are forwarded to the DNS servers
 //!   this PC uses.
 //! - ICMP echo: answered here for the gateway, sent with the Windows ICMP API
@@ -24,14 +25,19 @@
 mod classify;
 mod device;
 mod flows;
+mod reassembly;
 mod stats;
+mod udp;
 
 use std::{
     collections::HashSet,
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -52,13 +58,16 @@ use self::{
     classify::{Action, Rules},
     device::StackDevice,
     flows::{FlowDenied, FlowLimits, FlowPermit, Flows},
+    reassembly::Reassembler,
     stats::{ClientTable, Counters},
+    udp::{Datagram, Mappings, Sent},
 };
 use crate::{
     config::{CaptureMode, DhcpMode, Subnet},
     dhcp::{self, Engine},
     divert::{self, Captured, Layer, Outgoing, Wire, WireIo},
     dns::Dns,
+    egress::Egress,
     packet, ping,
     status::{Traffic, TrafficSource},
 };
@@ -69,8 +78,16 @@ pub use self::stats::human_bytes;
 const MTU: usize = 1500;
 /// Largest UDP payload that fits one hotspot packet.
 const MAX_UDP_PAYLOAD: usize = MTU - 20 - 8;
-/// A TCP connection with no traffic for this long is closed.
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// A TCP connection with no traffic for this long is closed: the 2 h 4 min
+/// RFC 5382 asks of a NAT, so idle connections of apps that ping rarely
+/// (push notifications, chat, game lobbies) survive.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 3600 + 4 * 60);
+/// Bytes the stack may have in flight toward a client, and buffer from one.
+/// The stack's default (16 KiB) held a download to 16 KiB per round trip,
+/// which on Wi-Fi with power-save latency spikes came down to a trickle.
+const TCP_WINDOW: u32 = 256 * 1024;
+/// MSS announced to clients: a full 1500-byte packet.
+const TCP_MSS: u16 = (MTU - 40) as u16;
 /// Extra time the stack waits on top of the relay's own UDP idle timeout, so
 /// the relay is the one that ends a flow.
 const STACK_UDP_GRACE: Duration = Duration::from_secs(10);
@@ -95,6 +112,8 @@ pub struct RelayConfig {
     pub udp_idle: Duration,
     /// Addresses of this PC's own network interfaces other than the hotspot's.
     pub own_addrs: HashSet<Ipv4Addr>,
+    /// The connection the relayed traffic leaves through; None: the routing decides.
+    pub egress: Option<Egress>,
 }
 
 /// State the flow tasks and the packet device share with the relay loop.
@@ -108,6 +127,9 @@ struct Shared {
     rules: Rules,
     udp_idle: Duration,
     pings: Arc<Semaphore>,
+    egress: Option<Egress>,
+    /// IPv4 identification of the fragmented datagrams sent to clients.
+    next_ip_id: AtomicU16,
 }
 
 impl TrafficSource for Shared {
@@ -134,6 +156,8 @@ pub struct Relay {
     rx: mpsc::Receiver<Captured>,
     inject: mpsc::Sender<Outgoing>,
     to_stack: mpsc::Sender<Vec<u8>>,
+    udp: Mappings,
+    fragments: Reassembler,
     tasks: JoinSet<()>,
     stack: IpStack,
     shared: Arc<Shared>,
@@ -176,6 +200,8 @@ impl Relay {
             },
             udp_idle: config.udp_idle,
             pings: Arc::new(Semaphore::new(MAX_PINGS)),
+            egress: config.egress,
+            next_ip_id: AtomicU16::new(1),
         });
         let (to_stack, from_clients) = mpsc::channel(STACK_QUEUE);
         let device = StackDevice::new(from_clients, wire.tx.clone(), shared.clone());
@@ -186,6 +212,9 @@ impl Relay {
             .udp_timeout(config.udp_idle + STACK_UDP_GRACE);
         let mut tcp = TcpConfig::default();
         tcp.timeout = TCP_IDLE_TIMEOUT;
+        tcp.max_unacked_bytes = TCP_WINDOW;
+        tcp.read_buffer_size = TCP_WINDOW as usize;
+        tcp.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(TCP_MSS)]);
         stack_config.with_tcp_config(tcp);
 
         Ok(Self {
@@ -193,6 +222,8 @@ impl Relay {
             rx: wire.rx,
             inject: wire.tx,
             to_stack,
+            udp: Mappings::default(),
+            fragments: Reassembler::default(),
             tasks: JoinSet::new(),
             stack: IpStack::new(stack_config, device),
             shared,
@@ -264,6 +295,20 @@ impl Relay {
         if layer == Layer::Forward {
             shared.counters.captured_forward.bump();
         }
+        // Fragments are put back together first; the whole datagram then goes
+        // through the same rules as any other packet.
+        let fragment_from_client = packet::parse_ipv4(&packet)
+            .is_some_and(|ip| ip.fragment && shared.rules.subnet.contains(ip.src));
+        if fragment_from_client {
+            shared.counters.fragments.bump();
+            match self.fragments.push(&packet, std::time::Instant::now()) {
+                Some(whole) => {
+                    shared.counters.reassembled.bump();
+                    packet = whole;
+                }
+                None => return Ok(()),
+            }
+        }
         let now = dhcp::now_secs();
         let action = shared
             .rules
@@ -287,7 +332,7 @@ impl Relay {
                 }
                 let health = &mut self.health;
                 health.first_client_packet.get_or_insert_with(Instant::now);
-                if matches!(action, Action::Stack(_)) && dst != shared.gateway {
+                if matches!(action, Action::Stack(_) | Action::Udp) && dst != shared.gateway {
                     health.saw_remote_traffic = true;
                 }
             }
@@ -298,6 +343,10 @@ impl Relay {
             Action::Drop(reason) => {
                 shared.counters.dropped(reason).bump();
                 debug!(?src, ?dst, ?reason, ?layer, "dropped a captured packet");
+                Ok(())
+            }
+            Action::Udp => {
+                self.on_udp(&packet);
                 Ok(())
             }
             Action::Stack(kind) => {
@@ -359,6 +408,51 @@ impl Relay {
         }
         dhcp::save_if_changed(engine, lease_path, now);
         Ok(())
+    }
+
+    /// Hand a client's UDP datagram to its mapping, opening one if needed.
+    fn on_udp(&mut self, packet: &[u8]) {
+        let Some(ip) = packet::parse_ipv4(packet) else {
+            return;
+        };
+        let (Some(payload), Some(ports)) = (packet::udp_payload(ip.payload), ip.payload.get(..4))
+        else {
+            return;
+        };
+        let client = SocketAddrV4::new(ip.src, u16::from_be_bytes([ports[0], ports[1]]));
+        let dst = SocketAddrV4::new(ip.dst, u16::from_be_bytes([ports[2], ports[3]]));
+        let datagram = Datagram {
+            dst,
+            payload: payload.to_vec(),
+        };
+        let datagram = match self.udp.send(client, datagram) {
+            Sent::Queued => return,
+            Sent::Full => {
+                self.shared.counters.udp_queue_full.bump();
+                return;
+            }
+            Sent::NoMapping(datagram) => datagram,
+        };
+        let Some(permit) = self.admit(SocketAddr::V4(client)) else {
+            return;
+        };
+        let shared = self.shared.clone();
+        let context = udp::Context {
+            shared: shared.clone(),
+            inject: self.inject.clone(),
+            idle: shared.udp_idle,
+            permit,
+        };
+        match self.udp.open(client, datagram, shared.egress, context) {
+            Ok(task) => {
+                shared.counters.udp_flows.bump();
+                self.tasks.spawn(task);
+            }
+            Err(e) => {
+                shared.counters.udp_send_failed.bump();
+                debug!(%client, "could not open a UDP socket: {e}");
+            }
+        }
     }
 
     fn on_stream(&mut self, stream: IpStackStream) {
@@ -424,7 +518,7 @@ impl Relay {
                 }
             } else {
                 shared.counters.tcp_flows.bump();
-                match flows::connect_tcp(dst).await {
+                match flows::connect_tcp(shared.egress, dst).await {
                     Ok(mut server) => {
                         finish_tcp(&client, dst, flows::pipe(&mut stream, &mut server).await)
                     }
@@ -490,9 +584,10 @@ impl Relay {
             return;
         };
         let data = echo.data.to_vec();
+        let source = shared.egress.map(|egress| egress.addr);
         self.tasks.spawn(async move {
             let _slot = slot;
-            match ping::echo(dst, data, PING_TIMEOUT).await {
+            match ping::echo(dst, data, PING_TIMEOUT, source).await {
                 Ok(Some(reply)) => {
                     let _ = packet.send(packet::echo_reply_message(id, seq, &reply));
                 }
@@ -503,6 +598,8 @@ impl Relay {
     }
 
     fn housekeeping(&mut self) {
+        self.udp.prune();
+        self.fragments.expire(std::time::Instant::now());
         let health = &mut self.health;
         if !health.warned_no_remote_traffic
             && !health.saw_remote_traffic
@@ -529,7 +626,8 @@ impl Relay {
         let io = &s.io;
         info!(
             "{what}: captured {} packets ({} on the forward layer; dropped {}, capture queue \
-             overflow {}), injected {} (errors {}, last error {}), {} flows open",
+             overflow {}), injected {} (errors {}, last error {}), {} flows open ({} UDP \
+             mappings)",
             s.counters.captured.get(),
             s.counters.captured_forward.get(),
             s.counters.dropped_total(),
@@ -538,6 +636,7 @@ impl Relay {
             io.inject_errors.load(Ordering::Relaxed),
             io.last_inject_error.load(Ordering::Relaxed),
             s.flows.total(),
+            self.udp.len(),
         );
         for line in stats::client_lines(&s.clients.snapshot(), |ip| s.flows.active(ip)) {
             info!("  {line}");
@@ -636,6 +735,7 @@ mod tests {
                 capture: mode,
                 udp_idle: Duration::from_secs(30),
                 own_addrs: HashSet::new(),
+                egress: None,
             },
             Arc::new(dns),
         )

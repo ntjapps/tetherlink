@@ -1,5 +1,6 @@
 //! The few settings the GUI edits: the hotspot name, its passphrase, how the
-//! access point is created and the capture mode.
+//! access point is created, the capture mode and the network connection to
+//! share.
 //!
 //! They are written into the config file with `toml_edit`, so every other key
 //! and every comment in the file stays as it is. What is saved always passes
@@ -33,6 +34,8 @@ pub struct Settings {
     pub passphrase: String,
     pub method: HotspotMethod,
     pub capture: CaptureMode,
+    /// `hotspot.share_from`: the connection to share, None for automatic.
+    pub share_from: Option<String>,
 }
 
 // Hand-written so the passphrase never reaches a log.
@@ -43,6 +46,7 @@ impl std::fmt::Debug for Settings {
             .field("passphrase", &"<hidden>")
             .field("method", &self.method)
             .field("capture", &self.capture)
+            .field("share_from", &self.share_from)
             .finish()
     }
 }
@@ -82,6 +86,7 @@ impl Settings {
             passphrase: string_at(&doc, "hotspot", "passphrase").unwrap_or(defaults.passphrase),
             method: method_of(&doc),
             capture: capture_of(&doc),
+            share_from: share_from_of(&doc),
         })
     }
 
@@ -91,6 +96,7 @@ impl Settings {
             passphrase: string_at(doc, "hotspot", "passphrase").unwrap_or_default(),
             method: method_of(doc),
             capture: capture_of(doc),
+            share_from: share_from_of(doc),
         }
     }
 
@@ -119,6 +125,10 @@ impl Settings {
         set_string(&mut doc, "hotspot", "passphrase", &self.passphrase)?;
         set_string(&mut doc, "hotspot", "method", self.method.as_str())?;
         set_string(&mut doc, "capture", "mode", self.capture.as_str())?;
+        match self.share_from.as_deref() {
+            Some(name) => set_string(&mut doc, "hotspot", "share_from", name)?,
+            None => remove_key(&mut doc, "hotspot", "share_from"),
+        }
         let text = doc.to_string();
         Config::parse(&text)?;
         Ok(text)
@@ -138,6 +148,18 @@ fn method_of(doc: &DocumentMut) -> HotspotMethod {
     match string_at(doc, "hotspot", "method").as_deref() {
         Some("wifi-direct") => HotspotMethod::WifiDirect,
         _ => HotspotMethod::default(),
+    }
+}
+
+/// The connection to share; an empty name counts as none.
+fn share_from_of(doc: &DocumentMut) -> Option<String> {
+    string_at(doc, "hotspot", "share_from").filter(|name| !name.is_empty())
+}
+
+/// Remove `[section] key` if it is there.
+fn remove_key(doc: &mut DocumentMut, section: &str, key: &str) {
+    if let Some(table) = doc.get_mut(section).and_then(|t| t.as_table_like_mut()) {
+        table.remove(key);
     }
 }
 
@@ -294,6 +316,7 @@ mod tests {
             passphrase: passphrase.into(),
             capture,
             method: HotspotMethod::WifiDirect,
+            share_from: None,
         }
     }
 
@@ -464,6 +487,37 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(cfg.network.lease_hours, 3);
         assert_eq!(cfg.clients.block.len(), 1);
         assert_eq!(leftovers(&dir), ["tetherlink.toml"]);
+    }
+
+    #[test]
+    fn the_shared_connection_is_saved_read_back_and_removed() {
+        let dir = TempDir::new("share-from");
+        fs::write(dir.file(), CONFIG).unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap().share_from, None);
+        let phone = Settings {
+            share_from: Some("Phone \"USB\"".into()),
+            ..settings("net", "long-enough-pass", CaptureMode::Forward)
+        };
+        phone.save(&dir.file()).unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap(), phone);
+        let cfg = Config::load(&dir.file()).unwrap();
+        assert_eq!(cfg.hotspot.share_from.as_deref(), Some("Phone \"USB\""));
+        // Automatic again: the key goes, the rest of the file stays.
+        let automatic = Settings {
+            share_from: None,
+            ..phone
+        };
+        automatic.save(&dir.file()).unwrap();
+        let text = fs::read_to_string(dir.file()).unwrap();
+        assert!(!text.contains("share_from"), "{text}");
+        assert!(text.contains("# the name devices see"), "{text}");
+        assert_eq!(Settings::load(&dir.file()).unwrap(), automatic);
+        // An empty name in the file means automatic, and is refused on save.
+        let empty = Settings {
+            share_from: Some(String::new()),
+            ..automatic
+        };
+        assert!(empty.save(&dir.file()).is_err());
     }
 
     #[test]

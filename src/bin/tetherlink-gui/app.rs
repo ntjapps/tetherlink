@@ -1,5 +1,6 @@
 //! The window: state and Start/Stop in the header, the hotspot's name and
-//! passphrase, the connected devices, the settings form and the log.
+//! passphrase, the connected devices, the settings form (with the network
+//! connection to share) and the log.
 //!
 //! `update` runs about once a second (and on every click or tray event). It
 //! only reads the engine's `StatusHandle`; starting and stopping hand the work
@@ -8,6 +9,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -17,6 +19,7 @@ use tetherlink::{
     config::{CaptureMode, HotspotMethod},
     controller::Controller,
     logbuf::LogBuffer,
+    mobile_hotspot::{self, Candidate},
     settings::Settings,
     status::{human_bytes, ClientRow, Phase, Snapshot, StatusHandle},
 };
@@ -61,6 +64,12 @@ pub struct App {
     problem: Option<String>,
     show_passphrase: bool,
     notice: Option<Notice>,
+    /// The PC's connected network connections, offered as what to share.
+    connections: Vec<Candidate>,
+    /// Reading the connections runs on its own thread (WinRT calls that
+    /// may take a moment); its answer arrives here.
+    connections_rx: Option<mpsc::Receiver<Result<Vec<Candidate>, String>>>,
+    connections_error: Option<String>,
     /// The log lines on screen, and how many had been logged by then.
     shown_log: Vec<String>,
     shown_log_pushed: u64,
@@ -94,7 +103,7 @@ impl App {
         if notice.is_none() && !controller.config_path().exists() {
             notice = create_config(&saved, controller.config_path());
         }
-        Self {
+        let mut app = Self {
             status: controller.status(),
             config_path: controller.config_path().to_path_buf(),
             controller,
@@ -110,6 +119,46 @@ impl App {
             shown_log: Vec::new(),
             shown_log_pushed: 0,
             quit_deadline: None,
+            connections: Vec::new(),
+            connections_rx: None,
+            connections_error: None,
+        };
+        app.refresh_connections();
+        app
+    }
+
+    /// Read the PC's network connections again, in the background.
+    fn refresh_connections(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("connections".into())
+            .spawn(move || {
+                let read = mobile_hotspot::connections().map_err(|e| format!("{e:#}"));
+                let _ = tx.send(read);
+            });
+        match spawned {
+            Ok(_) => self.connections_rx = Some(rx),
+            Err(e) => self.connections_error = Some(e.to_string()),
+        }
+    }
+
+    /// Take the connections read in the background, once they are there.
+    fn poll_connections(&mut self) {
+        let Some(rx) = &self.connections_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(all)) => {
+                self.connections = all.into_iter().filter(Candidate::connected).collect();
+                self.connections_error = None;
+                self.connections_rx = None;
+            }
+            Ok(Err(e)) => {
+                self.connections_error = Some(e);
+                self.connections_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.connections_rx = None,
         }
     }
 
@@ -329,7 +378,24 @@ impl App {
             ui.label("Capture mode");
             capture_picker(ui, &mut self.form.capture);
             ui.end_row();
+
+            ui.label("Shared connection");
+            ui.horizontal(|ui| {
+                share_picker(ui, &mut self.form.share_from, &self.connections);
+                let reading = self.connections_rx.is_some();
+                let refresh = egui::Button::new(if reading { "Reading..." } else { "Refresh" });
+                if ui.add_enabled(!reading, refresh).clicked() {
+                    self.refresh_connections();
+                }
+            });
+            ui.end_row();
         });
+        if let Some(error) = &self.connections_error {
+            ui.label(RichText::new(format!("Network connections not read: {error}")).color(AMBER));
+        }
+        if let Some(hint) = share_hint(&self.form, &self.connections) {
+            ui.weak(hint);
+        }
         if self.form != self.checked {
             self.checked = self.form.clone();
             self.problem = problem_of(&self.form);
@@ -394,6 +460,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray(ctx);
+        self.poll_connections();
         self.handle_close(ctx);
         let snapshot = self.status.snapshot();
         self.track_run(&snapshot.phase);
@@ -502,6 +569,59 @@ fn capture_picker(ui: &mut egui::Ui, capture: &mut CaptureMode) {
                 ui.selectable_value(capture, mode, capture_label(mode));
             }
         });
+}
+
+const AUTOMATIC_SHARE: &str = "Automatic (Windows' internet connection)";
+
+/// How a connection is listed in the picker.
+fn connection_label(connection: &Candidate) -> String {
+    if connection.is_internet {
+        format!("{} (internet)", connection.name)
+    } else {
+        connection.name.clone()
+    }
+}
+
+/// The connection to share: automatic, or one of the PC's connections. A
+/// saved choice that is not connected now stays selectable.
+fn share_picker(ui: &mut egui::Ui, share_from: &mut Option<String>, connections: &[Candidate]) {
+    let find = |name: &str| {
+        connections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let selected = match share_from.as_deref() {
+        None => AUTOMATIC_SHARE.to_owned(),
+        Some(name) => {
+            find(name).map_or_else(|| format!("{name} (not connected)"), connection_label)
+        }
+    };
+    egui::ComboBox::from_id_salt("share_from")
+        .selected_text(selected)
+        .width(280.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(share_from, None, AUTOMATIC_SHARE);
+            if let Some(name) = share_from.clone().filter(|name| find(name).is_none()) {
+                let label = format!("{name} (not connected)");
+                ui.selectable_value(share_from, Some(name), label);
+            }
+            for connection in connections {
+                let choice = Some(connection.name.clone());
+                ui.selectable_value(share_from, choice, connection_label(connection));
+            }
+        });
+}
+
+/// What to know about the chosen connection, if anything.
+fn share_hint(form: &Settings, connections: &[Candidate]) -> Option<&'static str> {
+    let name = form.share_from.as_deref()?;
+    let connection = connections
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))?;
+    (form.method == HotspotMethod::MobileHotspot && !connection.can_tether()).then_some(
+        "Windows cannot share this connection itself: Mobile Hotspot runs on another one, \
+         and the devices' traffic still leaves through this one.",
+    )
 }
 
 fn device_row(ui: &mut egui::Ui, row: &ClientRow) {

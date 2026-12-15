@@ -40,8 +40,19 @@ pub struct Counters {
     pub tcp_connect_failed: Counter,
     /// Flows refused because a client or the relay reached its flow limit.
     pub flow_limit: Counter,
-    /// Datagrams (replies from the internet) too large for one hotspot packet.
-    pub udp_oversize: Counter,
+    /// Datagrams from the internet too large for one hotspot packet, sent to
+    /// the client in fragments.
+    pub udp_fragmented: Counter,
+    /// Datagrams from the internet dropped because the client had not sent
+    /// anything to that address (the NAT's filtering).
+    pub udp_filtered: Counter,
+    /// Client datagrams dropped because their UDP mapping could not keep up.
+    pub udp_queue_full: Counter,
+    /// Client datagrams whose UDP socket could not be opened or sent.
+    pub udp_send_failed: Counter,
+    /// Fragments taken, and datagrams put back together from them.
+    pub fragments: Counter,
+    pub reassembled: Counter,
     drop_malformed: Counter,
     drop_fragment: Counter,
     drop_oversize: Counter,
@@ -83,7 +94,8 @@ impl Counters {
     pub fn breakdown(&self) -> String {
         format!(
             "captured={} captured_forward={} dhcp={} tcp_flows={} udp_flows={} dns_udp={} dns_tcp={} icmp={} \
-             tcp_connect_failed={} flow_limit={} udp_oversize={} | dropped: malformed={} \
+             tcp_connect_failed={} flow_limit={} udp_fragmented={} udp_filtered={} \
+             udp_queue_full={} udp_send_failed={} fragments={} reassembled={} | dropped: malformed={} \
              fragment={} oversize={} source={} not_leased={} blocked_destination={} protocol={}",
             self.captured.get(),
             self.captured_forward.get(),
@@ -95,7 +107,12 @@ impl Counters {
             self.icmp.get(),
             self.tcp_connect_failed.get(),
             self.flow_limit.get(),
-            self.udp_oversize.get(),
+            self.udp_fragmented.get(),
+            self.udp_filtered.get(),
+            self.udp_queue_full.get(),
+            self.udp_send_failed.get(),
+            self.fragments.get(),
+            self.reassembled.get(),
             self.drop_malformed.get(),
             self.drop_fragment.get(),
             self.drop_oversize.get(),
