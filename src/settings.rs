@@ -1,5 +1,5 @@
 //! The few settings the GUI edits: the hotspot name, its passphrase, how the
-//! access point is created, the capture mode and the network connection to
+//! access point is created and on which band, the capture mode and the network connection to
 //! share.
 //!
 //! They are written into the config file with `toml_edit`, so every other key
@@ -17,7 +17,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use toml_edit::{value, DocumentMut};
 
-use crate::config::{describe_error_at, CaptureMode, Config, HotspotMethod};
+use crate::config::{describe_error_at, CaptureMode, Config, HotspotBand, HotspotMethod};
 
 /// A new config file starts from the documented example.
 const TEMPLATE: &str = include_str!("../config.example.toml");
@@ -33,6 +33,8 @@ pub struct Settings {
     pub ssid: String,
     pub passphrase: String,
     pub method: HotspotMethod,
+    /// `hotspot.band`; only Mobile Hotspot honours it.
+    pub band: HotspotBand,
     pub capture: CaptureMode,
     /// `hotspot.share_from`: the connection to share, None for automatic.
     pub share_from: Option<String>,
@@ -45,6 +47,7 @@ impl std::fmt::Debug for Settings {
             .field("ssid", &self.ssid)
             .field("passphrase", &"<hidden>")
             .field("method", &self.method)
+            .field("band", &self.band)
             .field("capture", &self.capture)
             .field("share_from", &self.share_from)
             .finish()
@@ -85,6 +88,7 @@ impl Settings {
             ssid: string_at(&doc, "hotspot", "ssid").unwrap_or(defaults.ssid),
             passphrase: string_at(&doc, "hotspot", "passphrase").unwrap_or(defaults.passphrase),
             method: method_of(&doc),
+            band: band_of(&doc),
             capture: capture_of(&doc),
             share_from: share_from_of(&doc),
         })
@@ -95,6 +99,7 @@ impl Settings {
             ssid: string_at(doc, "hotspot", "ssid").unwrap_or_default(),
             passphrase: string_at(doc, "hotspot", "passphrase").unwrap_or_default(),
             method: method_of(doc),
+            band: band_of(doc),
             capture: capture_of(doc),
             share_from: share_from_of(doc),
         }
@@ -124,6 +129,10 @@ impl Settings {
         set_string(&mut doc, "hotspot", "ssid", &self.ssid)?;
         set_string(&mut doc, "hotspot", "passphrase", &self.passphrase)?;
         set_string(&mut doc, "hotspot", "method", self.method.as_str())?;
+        // The automatic band is the default: a file without the key is left so.
+        if self.band != HotspotBand::Auto || string_at(&doc, "hotspot", "band").is_some() {
+            set_string(&mut doc, "hotspot", "band", self.band.as_str())?;
+        }
         set_string(&mut doc, "capture", "mode", self.capture.as_str())?;
         match self.share_from.as_deref() {
             Some(name) => set_string(&mut doc, "hotspot", "share_from", name)?,
@@ -151,6 +160,15 @@ fn method_of(doc: &DocumentMut) -> HotspotMethod {
         Some("mobile-hotspot") => HotspotMethod::MobileHotspot,
         _ => HotspotMethod::default(),
     }
+}
+
+/// The configured band; an absent or unknown value counts as automatic.
+fn band_of(doc: &DocumentMut) -> HotspotBand {
+    let name = string_at(doc, "hotspot", "band");
+    HotspotBand::ALL
+        .into_iter()
+        .find(|band| Some(band.as_str()) == name.as_deref())
+        .unwrap_or_default()
 }
 
 /// The connection to share; an empty name counts as none.
@@ -318,6 +336,7 @@ mod tests {
             passphrase: passphrase.into(),
             capture,
             method: HotspotMethod::WifiDirect,
+            band: HotspotBand::Auto,
             share_from: None,
         }
     }
@@ -346,7 +365,7 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(defaults.ssid, "tetherlink");
         assert_eq!(defaults.passphrase, "");
         assert_eq!(defaults.capture, CaptureMode::Forward);
-        assert_eq!(defaults.method, HotspotMethod::WifiDirect);
+        assert_eq!(defaults.method, HotspotMethod::MobileHotspot);
         assert!(defaults.validate().is_err());
         let own = Settings {
             passphrase: "my-own-passphrase".into(),
@@ -433,10 +452,10 @@ block = ["aa:bb:cc:dd:ee:ff"]
         let loaded = Settings::load(&dir.file()).unwrap();
         assert_eq!(loaded.capture, CaptureMode::Local);
         assert_eq!(loaded.ssid, "tetherlink");
-        assert_eq!(loaded.method, HotspotMethod::WifiDirect);
-        fs::write(dir.file(), "[hotspot]\nmethod = \"mobile-hotspot\"\n").unwrap();
-        let loaded = Settings::load(&dir.file()).unwrap();
         assert_eq!(loaded.method, HotspotMethod::MobileHotspot);
+        fs::write(dir.file(), "[hotspot]\nmethod = \"wifi-direct\"\n").unwrap();
+        let loaded = Settings::load(&dir.file()).unwrap();
+        assert_eq!(loaded.method, HotspotMethod::WifiDirect);
     }
 
     #[test]
@@ -492,6 +511,36 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(cfg.network.lease_hours, 3);
         assert_eq!(cfg.clients.block.len(), 1);
         assert_eq!(leftovers(&dir), ["tetherlink.toml"]);
+    }
+
+    #[test]
+    fn the_band_is_saved_read_back_and_left_out_while_automatic() {
+        let dir = TempDir::new("band");
+        fs::write(dir.file(), CONFIG).unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap().band, HotspotBand::Auto);
+        // Automatic on a file without the key adds nothing.
+        settings("net", "long-enough-pass", CaptureMode::Forward)
+            .save(&dir.file())
+            .unwrap();
+        assert!(!fs::read_to_string(dir.file()).unwrap().contains("band"));
+        for band in HotspotBand::ALL {
+            let chosen = Settings {
+                band,
+                ..settings("net", "long-enough-pass", CaptureMode::Forward)
+            };
+            chosen.save(&dir.file()).unwrap();
+            assert_eq!(Settings::load(&dir.file()).unwrap(), chosen);
+            assert_eq!(Config::load(&dir.file()).unwrap().hotspot.band, band);
+        }
+        // Back to automatic once a band was written: the key is kept, as "auto".
+        settings("net", "long-enough-pass", CaptureMode::Forward)
+            .save(&dir.file())
+            .unwrap();
+        let saved = fs::read_to_string(dir.file()).unwrap();
+        assert!(saved.contains("band = \"auto\""), "{saved}");
+        // An unknown value in the file loads as automatic (and is refused on save by Config).
+        fs::write(dir.file(), "[hotspot]\nband = \"7ghz\"\n").unwrap();
+        assert_eq!(Settings::load(&dir.file()).unwrap().band, HotspotBand::Auto);
     }
 
     #[test]

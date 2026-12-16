@@ -55,6 +55,9 @@ pub struct Hotspot {
     /// How the access point is created.
     #[serde(default)]
     pub method: HotspotMethod,
+    /// The Wi-Fi band of the access point. Only `mobile-hotspot` can honour it.
+    #[serde(default)]
+    pub band: HotspotBand,
     /// The name of the network connection to share (as Settings > Network
     /// shows it). The clients' traffic leaves through it, whatever Windows
     /// would route it through; with `mobile-hotspot` Windows also shares it
@@ -68,12 +71,45 @@ pub struct Hotspot {
 #[serde(rename_all = "kebab-case")]
 pub enum HotspotMethod {
     /// Windows' own Mobile Hotspot (tetherlink replaces its DHCP and routing).
-    /// Opt-in: Windows' Internet Connection Sharing runs next to tetherlink and
-    /// may still route the clients' traffic, which tetherlink then drops.
+    /// Windows' Internet Connection Sharing runs next to tetherlink and may
+    /// still route the clients' traffic, which tetherlink then drops.
+    #[default]
     MobileHotspot,
     /// A Wi-Fi Direct advertisement publisher in legacy mode.
-    #[default]
     WifiDirect,
+}
+
+/// The Wi-Fi band of the access point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum HotspotBand {
+    /// Windows chooses.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2.4ghz")]
+    Ghz2_4,
+    #[serde(rename = "5ghz")]
+    Ghz5,
+    #[serde(rename = "6ghz")]
+    Ghz6,
+}
+
+impl HotspotBand {
+    pub const ALL: [HotspotBand; 4] = [
+        HotspotBand::Auto,
+        HotspotBand::Ghz2_4,
+        HotspotBand::Ghz5,
+        HotspotBand::Ghz6,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotspotBand::Auto => "auto",
+            HotspotBand::Ghz2_4 => "2.4ghz",
+            HotspotBand::Ghz5 => "5ghz",
+            HotspotBand::Ghz6 => "6ghz",
+        }
+    }
 }
 
 impl HotspotMethod {
@@ -93,6 +129,7 @@ impl std::fmt::Debug for Hotspot {
             .field("passphrase", &"<hidden>")
             .field("wifi_direct_connections", &self.wifi_direct_connections)
             .field("method", &self.method)
+            .field("band", &self.band)
             .field("share_from", &self.share_from)
             .finish()
     }
@@ -713,11 +750,11 @@ mod tests {
     }
 
     #[test]
-    fn method_defaults_to_wifi_direct() {
+    fn method_defaults_to_mobile_hotspot() {
         let cfg = Config::parse(&with_network("")).unwrap();
-        assert_eq!(cfg.hotspot.method, HotspotMethod::WifiDirect);
+        assert_eq!(cfg.hotspot.method, HotspotMethod::MobileHotspot);
         assert_eq!(cfg.hotspot.share_from, None);
-        assert_eq!(HotspotMethod::default().as_str(), "wifi-direct");
+        assert_eq!(HotspotMethod::default().as_str(), "mobile-hotspot");
     }
 
     #[test]
@@ -737,22 +774,56 @@ mod tests {
     }
 
     #[test]
+    fn band_defaults_to_auto_and_is_parsed_from_its_four_names() {
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert_eq!(cfg.hotspot.band, HotspotBand::Auto);
+        assert_eq!(HotspotBand::default().as_str(), "auto");
+        for (name, want) in [
+            ("auto", HotspotBand::Auto),
+            ("2.4ghz", HotspotBand::Ghz2_4),
+            ("5ghz", HotspotBand::Ghz5),
+            ("6ghz", HotspotBand::Ghz6),
+        ] {
+            let cfg = Config::parse(&with_network(&format!("band = \"{name}\"\n"))).unwrap();
+            assert_eq!(cfg.hotspot.band, want);
+            assert_eq!(want.as_str(), name);
+            assert!(HotspotBand::ALL.contains(&want));
+        }
+        for bad in ["2.4", "5GHz", "5 ghz", "7ghz", "both", ""] {
+            let err = Config::parse(&with_network(&format!("band = \"{bad}\"\n")));
+            assert!(err.is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn band_is_accepted_with_either_method() {
+        for method in ["mobile-hotspot", "wifi-direct"] {
+            let text = with_network(&format!("method = \"{method}\"\nband = \"5ghz\"\n"));
+            assert_eq!(
+                Config::parse(&text).unwrap().hotspot.band,
+                HotspotBand::Ghz5
+            );
+        }
+    }
+
+    #[test]
     fn mobile_hotspot_needs_the_windows_subnet() {
         let network = "[network]\nsubnet = \"10.5.0.0/16\"\ndhcp_range_start = \"10.5.1.10\"\n\
                        dhcp_range_end = \"10.5.1.200\"\nlease_hours = 1\n";
-        let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));
-        let err = Config::parse(&explicit).unwrap_err().to_string();
+        let err = Config::parse(&with_network(network))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("192.168.137.0/24"), "{err}");
         assert!(err.contains("wifi-direct"), "{err}");
-        // Wi-Fi Direct (the default) takes it, and Mobile Hotspot takes its
-        // own subnet and a narrower range inside it.
+        let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));
+        assert!(Config::parse(&explicit).is_err());
+        // Wi-Fi Direct takes it, and Mobile Hotspot takes its own subnet and
+        // a narrower range inside it.
         assert!(Config::parse(&with_direct_network(network)).is_ok());
-        assert!(Config::parse(&with_network(network)).is_ok());
         let own = "[network]\nsubnet = \"192.168.137.0/24\"\n\
                    dhcp_range_start = \"192.168.137.20\"\n\
                    dhcp_range_end = \"192.168.137.30\"\nlease_hours = 1\n";
-        let own = format!("method = \"mobile-hotspot\"\n{own}");
-        assert!(Config::parse(&with_network(&own)).is_ok());
+        assert!(Config::parse(&with_network(own)).is_ok());
     }
 
     #[test]
@@ -773,7 +844,7 @@ mod tests {
     fn debug_output_shows_the_method_but_not_the_passphrase() {
         let cfg = Config::parse(&with_network("share_from = \"Home\"\n")).unwrap();
         let text = format!("{:?}", cfg.hotspot);
-        assert!(text.contains("WifiDirect"), "{text}");
+        assert!(text.contains("MobileHotspot"), "{text}");
         assert!(text.contains("Home"), "{text}");
         assert!(!text.contains("12345678"), "{text}");
     }

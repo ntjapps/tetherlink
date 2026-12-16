@@ -68,15 +68,15 @@ never sees a second, conflicting copy of an answer.
 
 ## Requirements
 
-- Windows 10/11 x64 with a Wi-Fi adapter that supports Wi-Fi Direct (the
-  default method) or Mobile Hotspot (`hotspot.method = "mobile-hotspot"`)
+- Windows 10/11 x64 with a Wi-Fi adapter that supports Mobile Hotspot (the
+  default method) or Wi-Fi Direct (`hotspot.method = "wifi-direct"`)
 - Administrator rights (needed to run the hotspot, assign its address and load
   the WinDivert driver); `tetherlink-gui.exe` asks for them itself
 - `WinDivert.dll` and `WinDivert64.sys` next to `tetherlink.exe` (they are
   part of the release package)
-- With `"mobile-hotspot"` Windows' Mobile Hotspot is started and stopped by
-  tetherlink; with the default `"wifi-direct"` it must be off, because it uses
-  the same Wi-Fi hardware. The Internet Connection Sharing service may keep running:
+- With the default method Windows' Mobile Hotspot is started and stopped by
+  tetherlink; with `"wifi-direct"` it must be off, because it uses the same
+  Wi-Fi hardware. The Internet Connection Sharing service may keep running:
   tetherlink takes the hotspot's packets before it sees them
 
 Security software may flag or block the WinDivert driver (a packet-capture
@@ -133,17 +133,19 @@ across rebuilds.
 
 `hotspot.method` in the config file decides how the access point is created:
 
-- `"wifi-direct"` (default): tetherlink creates a Wi-Fi Direct legacy access
-  point of its own (`hotspot.wifi_direct_connections` applies to this method
-  only). Windows does not switch Internet Connection Sharing on for it, so
-  tetherlink is the only router the devices have. Some adapters (seen on a Realtek
-  RTL8822CE that was also connected to a 5 GHz network on the same radio)
-  disconnect the devices every few minutes with this kind of access point; if
-  that happens, switch to `"mobile-hotspot"`.
-- `"mobile-hotspot"` (opt-in): tetherlink asks Windows to run its own Mobile
+- `"mobile-hotspot"` (default): tetherlink asks Windows to run its own Mobile
   Hotspot (`NetworkOperatorTetheringManager`) with the network name and
-  passphrase from the config file. It keeps devices associated reliably on the
-  adapters above.
+  passphrase from the config file. This is the default because it keeps
+  devices associated reliably: with a Wi-Fi Direct access point, some
+  adapters (seen on a Realtek RTL8822CE that was also connected to a 5 GHz
+  network on the same radio) disconnect the devices every few minutes, while
+  Windows' Mobile Hotspot on the same radio kept them for as long as it was
+  watched.
+- `"wifi-direct"`: tetherlink creates a Wi-Fi Direct legacy access point of its
+  own (`hotspot.wifi_direct_connections` applies to this method only).
+  Windows does not switch Internet Connection Sharing on for it. Choose it if
+  Mobile Hotspot does not work on your adapter; if devices keep dropping on an
+  adapter such as the Realtek RTL8822CE, go back to `"mobile-hotspot"`.
 
 Either way tetherlink does the rest itself: it answers DHCP, captures the
 devices' packets and relays them from the PC. With Mobile Hotspot, Windows
@@ -180,9 +182,8 @@ alone when `dhcp.mode = "windows"`. Be aware of the following with
   is treated like any other loss of the access point and rebuilt.
 - The radio tuning below applies to both methods.
 
-Before version 0.4.8 `"mobile-hotspot"` was the default. A config file that
-does not set `method` now gets `"wifi-direct"`; add
-`method = "mobile-hotspot"` to `[hotspot]` to keep the old behaviour.
+If you used a custom `network.subnet` before this setting existed, add
+`method = "wifi-direct"` to `[hotspot]` to keep that behaviour.
 
 ### Shared connection
 
@@ -308,14 +309,27 @@ connection fails, and the log says what it found. In the `relay stats` lines:
 
 If devices drop off the hotspot now and then (a phone reports "IP
 configuration failure" or "no internet" and reconnects or gives up), check
-whether `hotspot.method` is `"wifi-direct"` (the default): that kind of access
-point was seen to lose its devices every few minutes on some adapters (a
-Realtek RTL8822CE, for example), and `"mobile-hotspot"` does not. With
+whether `hotspot.method` is `"wifi-direct"`: that kind of access point was
+seen to lose its devices every few minutes on some adapters (a Realtek
+RTL8822CE, for example), and `"mobile-hotspot"` (the default) does not. With
 `"wifi-direct"`, also check
 `hotspot.wifi_direct_connections`: answering Wi-Fi Direct connection requests
 from nearby devices that never complete was seen to disconnect the other
 devices each time a request timed out, so it is off by default; devices
 joining with the SSID and passphrase do not need it.
+
+### Wi-Fi band
+
+`hotspot.band` (also "Wi-Fi band" in the GUI) chooses the band of the access
+point: `"auto"` (default, Windows chooses), `"2.4ghz"`, `"5ghz"` or `"6ghz"`.
+2.4 GHz is the most compatible with devices; 5 GHz is faster but can conflict
+when the PC itself is connected to Wi-Fi on another 5 GHz channel (the same
+radio can only use one), which Windows reports as "the Wi-Fi band is in use by
+another connection": then pick another band. The setting applies to
+`"mobile-hotspot"` only. If the adapter or Windows does not support the chosen
+band, tetherlink logs a warning and falls back to `"auto"`. Windows has no band
+setting for Wi-Fi Direct: with `"wifi-direct"` a band other than `"auto"` is
+ignored, with a warning.
 
 ### Radio tuning
 
