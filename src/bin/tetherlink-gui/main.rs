@@ -17,7 +17,7 @@ fn main() {
     // Before anything loads a DLL.
     let dll_search = native::harden_dll_search();
     let logs = logbuf::LogBuffer::new(logbuf::DEFAULT_LINES);
-    logbuf::install(&logs);
+    let log_level = logbuf::install(&logs);
     if let Err(e) = dll_search {
         tracing::warn!("could not restrict where DLLs are loaded from: {e}");
     }
@@ -67,7 +67,7 @@ fn main() {
         "tetherlink",
         options,
         Box::new(move |cc| {
-            let app = app::App::new(cc, controller, logs, settings);
+            let app = app::App::new(cc, controller, logs, log_level, settings);
             Ok(Box::new(app))
         }),
     );
