@@ -21,6 +21,12 @@ pub enum Reason {
     Oversize,
     /// Source address outside the hotspot subnet, or the gateway's own address.
     BadSource,
+    /// A packet addressed to a client that does not come from a client: a
+    /// reply that Windows (Internet Connection Sharing's NAT, DNS proxy, ...)
+    /// sends or forwards to the client on its own. tetherlink delivers every
+    /// reply itself and injects it past this capture, so anything captured on
+    /// its way to a client is a second, unwanted copy and is dropped.
+    ForeignReply,
     /// `dhcp.mode = "tetherlink"` relays only addresses with an active lease.
     NotLeased,
     /// Destination the relay never connects to, see `Rules::flow_denied`.
@@ -67,6 +73,12 @@ impl Rules {
         ip == self.gateway || self.own.contains(&ip)
     }
 
+    /// Whether `ip` is the address of a hotspot client: in the subnet and not
+    /// the PC's own hotspot address.
+    fn is_client(&self, ip: Ipv4Addr) -> bool {
+        self.subnet.contains(ip) && ip != self.gateway
+    }
+
     /// The layer to inject a packet for a client on, by its source address.
     /// In forward mode a packet that does not come from this PC is injected as
     /// a forwarded one; everything else (and everything in local mode) as an
@@ -93,6 +105,17 @@ impl Rules {
         let Some(ip) = packet::parse_ipv4(packet) else {
             return Action::Drop(Reason::Malformed);
         };
+        // Addressed to a client but not sent by one: Windows is routing the
+        // client too (or answering it). Checked before everything else, so
+        // that these packets (fragments included) are not counted as bad
+        // sources. A DHCP request that a client without an address sends to
+        // the subnet is not one.
+        let dhcp_request = ip.src.is_unspecified()
+            && ip.protocol == PROTO_UDP
+            && packet::dst_port(ip.payload) == Some(DHCP_SERVER_PORT);
+        if self.subnet.contains(ip.dst) && !self.is_client(ip.src) && !dhcp_request {
+            return Action::Drop(Reason::ForeignReply);
+        }
         if ip.fragment {
             return Action::Drop(Reason::Fragment);
         }
@@ -113,7 +136,7 @@ impl Rules {
                 Action::Drop(Reason::BadSource)
             };
         }
-        if !self.subnet.contains(ip.src) || ip.src == self.gateway {
+        if !self.is_client(ip.src) {
             return Action::Drop(Reason::BadSource);
         }
         if self.dhcp == DhcpMode::Tetherlink && !permitted(ip.src) {
@@ -439,6 +462,7 @@ mod tests {
             Action::Drop(Reason::Protocol)
         );
     }
+
     fn forward_rules(dhcp: DhcpMode) -> Rules {
         Rules {
             capture: CaptureMode::Forward,
@@ -534,6 +558,94 @@ mod tests {
         assert_eq!(
             r.classify(Layer::Forward, &gre, all),
             Action::Drop(Reason::Protocol)
+        );
+    }
+
+    #[test]
+    fn replies_that_tetherlink_did_not_send_are_dropped() {
+        let remote = [93, 184, 216, 34];
+        for mode in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            let r = forward_rules(mode);
+            // Windows forwarding the real server's reply to a client.
+            assert_eq!(
+                r.classify(Layer::Forward, &tcp(remote, CLIENT, 40001), all),
+                Action::Drop(Reason::ForeignReply),
+                "{mode:?}"
+            );
+            assert_eq!(
+                r.classify(Layer::Forward, &udp(remote, CLIENT, 40001, b"r"), all),
+                Action::Drop(Reason::ForeignReply)
+            );
+            assert_eq!(
+                r.classify(Layer::Forward, &icmp(remote, CLIENT), all),
+                Action::Drop(Reason::ForeignReply)
+            );
+            // The ICS DNS proxy (and anything else from the PC) on the network layer.
+            assert_eq!(
+                r.classify(
+                    Layer::Network,
+                    &udp([192, 168, 137, 1], CLIENT, 53, b"a"),
+                    all
+                ),
+                Action::Drop(Reason::ForeignReply)
+            );
+            assert_eq!(
+                r.classify(Layer::Network, &icmp([192, 168, 137, 1], CLIENT), all),
+                Action::Drop(Reason::ForeignReply)
+            );
+            // To the subnet broadcast address, too.
+            assert_eq!(
+                r.classify(
+                    Layer::Network,
+                    &udp([192, 168, 137, 1], [192, 168, 137, 255], 1900, b"x"),
+                    all
+                ),
+                Action::Drop(Reason::ForeignReply)
+            );
+            // Foreign fragments are not counted as fragments of a client.
+            let mut fragment = tcp(remote, CLIENT, 40001);
+            fragment[6] = 0x20;
+            assert_eq!(
+                r.classify(Layer::Forward, &fragment, all),
+                Action::Drop(Reason::ForeignReply)
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_replies_win_over_the_lease_check_and_other_source_checks() {
+        let r = rules(DhcpMode::Tetherlink);
+        assert_eq!(
+            r.classify(Layer::Network, &tcp([10, 0, 0, 5], CLIENT, 1), |_| false),
+            Action::Drop(Reason::ForeignReply)
+        );
+        // Sent by the PC to a client address that was never leased.
+        assert_eq!(
+            r.classify(
+                Layer::Network,
+                &udp([192, 168, 137, 1], [192, 168, 137, 99], 53, b"a"),
+                |_| false
+            ),
+            Action::Drop(Reason::ForeignReply)
+        );
+    }
+
+    #[test]
+    fn a_dhcp_request_without_an_address_is_not_a_foreign_reply() {
+        let r = rules(DhcpMode::Tetherlink);
+        let to_gateway = udp([0, 0, 0, 0], [192, 168, 137, 1], 67, &[1; 240]);
+        assert_eq!(
+            r.classify(Layer::Network, &to_gateway, |_| false),
+            Action::Dhcp
+        );
+    }
+
+    #[test]
+    fn traffic_between_clients_is_not_a_foreign_reply() {
+        let r = rules(DhcpMode::Tetherlink);
+        assert_eq!(
+            r.classify(Layer::Network, &tcp(CLIENT, [192, 168, 137, 50], 80), all),
+            Action::Drop(Reason::BlockedDestination)
         );
     }
 }

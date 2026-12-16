@@ -5,7 +5,9 @@
 //! away from Windows, which therefore never processes them) and lets it inject
 //! packets back. With `capture.mode = "forward"` a second handle on the
 //! forward layer takes the packets Windows would route to other hosts (there
-//! the packets are never reinjected: tetherlink relays them itself). The
+//! the packets are never reinjected: tetherlink relays them itself). Both
+//! handles also take what Windows sends or forwards *to* the clients, which is
+//! dropped: tetherlink is the only thing that delivers packets to them. The
 //! driver (`WinDivert64.sys`) and `WinDivert.dll` are loaded at runtime from
 //! the folder of the executable.
 //!
@@ -79,45 +81,73 @@ impl Filters {
     }
 }
 
-/// The network-layer filter: IPv4 TCP, UDP and ICMP arriving on the hotspot
-/// interface from addresses of the hotspot subnet.
+/// The network-layer filter. Two kinds of IPv4 packet are taken:
+///
+/// - inbound on the hotspot interface from addresses of the hotspot subnet
+///   (TCP, UDP and ICMP): what the clients send to this PC;
+/// - outbound to an address of the hotspot subnet (any protocol, loopback
+///   excluded): what Windows itself sends to a client (Internet Connection
+///   Sharing's DNS proxy answers, ICMP errors, its DHCP server, ...). The relay
+///   drops all of it, so that the only packets a client receives are the ones
+///   tetherlink injects.
+///
+/// Dropping is safe because tetherlink's own injections are not captured again:
+/// both handles open with priority 0, and WinDivert never hands a packet that
+/// a handle injected to a handle of equal or higher priority (it only reaches
+/// handles of a lower priority, and tetherlink has none). tetherlink
+/// also never sends anything to a client through an OS socket: DHCP and DNS
+/// replies are injected like the relayed traffic.
 ///
 /// In `Tetherlink` DHCP mode a DHCP request from a client that has no address
 /// yet (source 0.0.0.0, UDP port 67) is captured as well. In `Windows` mode UDP
-/// ports 67 and 68 are left alone so that Windows' own sharing service sees
-/// the DHCP exchange.
+/// ports 67 and 68 are left alone in both directions so that Windows' own
+/// sharing service can run the DHCP exchange.
 ///
 /// IPv6 is not captured, so Windows handles it as it normally would and does
 /// not forward it: clients fall back to IPv4.
 pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
     let (first, last) = (subnet.network(), subnet.broadcast());
-    let mut filter =
-        format!("inbound and ifIdx == {if_index} and ip and (tcp or udp or icmp) and ");
-    match dhcp {
-        DhcpMode::Tetherlink => filter.push_str(&format!(
+    let from_clients = match dhcp {
+        DhcpMode::Tetherlink => format!(
             "((ip.SrcAddr >= {first} and ip.SrcAddr <= {last}) or \
              (udp and udp.DstPort == 67 and ip.SrcAddr == {unspecified}))",
             unspecified = Ipv4Addr::UNSPECIFIED
-        )),
-        DhcpMode::Windows => filter.push_str(&format!(
+        ),
+        DhcpMode::Windows => format!(
             "ip.SrcAddr >= {first} and ip.SrcAddr <= {last} and \
              (udp? udp.DstPort != 67 and udp.DstPort != 68: true)"
-        )),
-    }
-    filter
+        ),
+    };
+    let to_clients = match dhcp {
+        DhcpMode::Tetherlink => format!("ip.DstAddr >= {first} and ip.DstAddr <= {last}"),
+        DhcpMode::Windows => format!(
+            "ip.DstAddr >= {first} and ip.DstAddr <= {last} and \
+             (udp? udp.SrcPort != 67 and udp.DstPort != 68: true)"
+        ),
+    };
+    format!(
+        "ip and ((inbound and ifIdx == {if_index} and (tcp or udp or icmp) and {from_clients}) \
+         or (outbound and loopback == 0 and {to_clients}))"
+    )
 }
 
-/// The forward-layer filter: every IPv4 packet from an address of the hotspot
-/// subnet. There is no interface test: at this layer `ifIdx` is the interface
-/// the packet leaves on, not the one it came in on, so the source address is
-/// all that identifies a client's packets. All protocols are taken (not only
-/// TCP, UDP and ICMP), so that nothing from a client is left for Windows to
-/// forward as it is.
+/// The forward-layer filter: every IPv4 packet with an address of the hotspot
+/// subnet as its source (a client's packet) or as its destination (a packet
+/// Windows forwards to a client, such as Internet Connection Sharing relaying
+/// the real server's reply; the relay drops it, since tetherlink delivers the
+/// replies itself). There is no interface test: at this layer `ifIdx` is the
+/// interface the packet leaves on, not the one it came in on, so the addresses
+/// are all that identifies a client's packets. All protocols are taken (not only
+/// TCP, UDP and ICMP), so that nothing from or to a client is left for Windows
+/// to forward as it is.
+///
+/// Packets tetherlink injects on this layer are not captured again, see
+/// [`capture_filter`].
 pub fn forward_filter(subnet: Subnet) -> String {
+    let (first, last) = (subnet.network(), subnet.broadcast());
     format!(
-        "ip and ip.SrcAddr >= {} and ip.SrcAddr <= {}",
-        subnet.network(),
-        subnet.broadcast()
+        "ip and ((ip.SrcAddr >= {first} and ip.SrcAddr <= {last}) or \
+         (ip.DstAddr >= {first} and ip.DstAddr <= {last}))"
     )
 }
 
@@ -706,23 +736,28 @@ mod tests {
     }
 
     #[test]
-    fn tetherlink_mode_filter_captures_clients_and_address_less_dhcp() {
+    fn tetherlink_mode_filter_captures_clients_address_less_dhcp_and_windows_replies() {
         assert_eq!(
             capture_filter(5, subnet(), DhcpMode::Tetherlink),
-            "inbound and ifIdx == 5 and ip and (tcp or udp or icmp) and \
+            "ip and ((inbound and ifIdx == 5 and (tcp or udp or icmp) and \
              ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
-             (udp and udp.DstPort == 67 and ip.SrcAddr == 0.0.0.0))"
+             (udp and udp.DstPort == 67 and ip.SrcAddr == 0.0.0.0))) or \
+             (outbound and loopback == 0 and \
+             ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255))"
         );
     }
 
     #[test]
-    fn windows_mode_filter_leaves_dhcp_ports_alone() {
+    fn windows_mode_filter_leaves_dhcp_ports_alone_in_both_directions() {
         let filter = capture_filter(12, subnet(), DhcpMode::Windows);
         assert_eq!(
             filter,
-            "inbound and ifIdx == 12 and ip and (tcp or udp or icmp) and \
+            "ip and ((inbound and ifIdx == 12 and (tcp or udp or icmp) and \
              ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255 and \
-             (udp? udp.DstPort != 67 and udp.DstPort != 68: true)"
+             (udp? udp.DstPort != 67 and udp.DstPort != 68: true)) or \
+             (outbound and loopback == 0 and \
+             ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255 and \
+             (udp? udp.SrcPort != 67 and udp.DstPort != 68: true)))"
         );
         assert!(!filter.contains("0.0.0.0"));
     }
@@ -732,7 +767,16 @@ mod tests {
         let subnet = Subnet::parse("10.20.0.0/16").unwrap();
         let filter = capture_filter(3, subnet, DhcpMode::Tetherlink);
         assert!(filter.contains("ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255"));
-        assert!(filter.starts_with("inbound and ifIdx == 3 and ip and "));
+        assert!(filter.contains("ip.DstAddr >= 10.20.0.0 and ip.DstAddr <= 10.20.255.255"));
+        assert!(filter.starts_with("ip and ((inbound and ifIdx == 3 and "));
+    }
+
+    #[test]
+    fn outbound_packets_to_clients_are_captured_but_not_loopback() {
+        for dhcp in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            let filter = capture_filter(5, subnet(), dhcp);
+            assert!(filter.contains("outbound and loopback == 0 and ip.DstAddr"));
+        }
     }
 
     #[test]
@@ -746,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_mode_adds_a_source_subnet_filter_without_interface_or_protocol_tests() {
+    fn forward_mode_adds_a_subnet_filter_without_interface_or_protocol_tests() {
         let filters = Filters::new(CaptureMode::Forward, 5, subnet(), DhcpMode::Tetherlink);
         // The network layer filter is the same as in local mode.
         assert_eq!(
@@ -756,7 +800,8 @@ mod tests {
         let forward = filters.forward.unwrap();
         assert_eq!(
             forward,
-            "ip and ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255"
+            "ip and ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
+             (ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255))"
         );
         // ifIdx is the destination interface at this layer, so it is not used;
         // and every protocol is taken, not only TCP, UDP and ICMP.
@@ -770,7 +815,8 @@ mod tests {
         let subnet = Subnet::parse("10.20.0.0/16").unwrap();
         assert_eq!(
             forward_filter(subnet),
-            "ip and ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255"
+            "ip and ((ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255) or \
+             (ip.DstAddr >= 10.20.0.0 and ip.DstAddr <= 10.20.255.255))"
         );
     }
 

@@ -9,10 +9,21 @@ passphrase = "change-me-please"   # WPA2, 8-63 printable ASCII characters; chang
 #   "mobile-hotspot" (default): Windows' own Mobile Hotspot. It keeps devices
 #     associated reliably. tetherlink sets Mobile Hotspot's network name and
 #     password to the ones here (they stay changed afterwards) and takes over
-#     addressing and routing itself, so Windows' internet sharing is bypassed.
-#     Needs network.subnet = 192.168.137.0/24, the address Windows gives it.
-#   "wifi-direct": a Wi-Fi Direct access point of tetherlink's own. Any subnet.
+#     addressing and routing itself. Windows' internet sharing may still forward
+#     the devices' traffic next to tetherlink; tetherlink drops every packet
+#     toward the devices that it did not send. Needs
+#     network.subnet = 192.168.137.0/24, the address Windows gives it.
+#   "wifi-direct": a Wi-Fi Direct access point of tetherlink's own, so Windows'
+#     internet sharing is not involved. Any subnet. Some adapters (e.g. Realtek
+#     RTL8822CE) disconnect devices on it every few minutes: use
+#     "mobile-hotspot" then.
 method = "mobile-hotspot"
+# The Wi-Fi band of the access point: "auto" (Windows chooses), "2.4ghz" (most
+# compatible), "5ghz" (faster, but it may conflict when this PC is itself
+# connected to Wi-Fi on another 5 GHz channel) or "6ghz". Applies to
+# "mobile-hotspot" only; a band the adapter does not support falls back to
+# "auto" with a warning.
+band = "auto"
 # The network connection to share (its name as shown in Settings > Network, or
 # pick it in the GUI). The devices' traffic then leaves through that connection
 # even if Windows would use another one for the internet (both methods). Left

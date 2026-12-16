@@ -24,12 +24,13 @@
 //! Addressing is tetherlink's own DHCP server's job (it captures the clients'
 //! requests, see `relay`), unless `dhcp.mode` hands it to Windows.
 
-use std::time::Duration;
+use std::{sync::Once, time::Duration};
 
 use anyhow::Result;
+use tracing::warn;
 
 use crate::{
-    config::{self, HotspotMethod},
+    config::{self, HotspotBand, HotspotMethod},
     mobile_hotspot,
 };
 
@@ -98,13 +99,25 @@ impl Hotspot {
         let (ssid, passphrase) = (&cfg.ssid, &cfg.passphrase);
         match cfg.method {
             HotspotMethod::WifiDirect => {
+                if cfg.band != HotspotBand::Auto {
+                    static WARNED: Once = Once::new();
+                    WARNED.call_once(|| {
+                        warn!(
+                            band = cfg.band.as_str(),
+                            "hotspot.band only applies to hotspot.method = \"mobile-hotspot\": \
+                             Windows has no band setting for Wi-Fi Direct, so the band is chosen \
+                             by the adapter"
+                        );
+                    });
+                }
                 let direct = cfg.wifi_direct_connections;
                 let hotspot = WifiDirect::start(ssid, passphrase, direct).await?;
                 Ok(Self::WifiDirect(hotspot))
             }
             HotspotMethod::MobileHotspot => {
                 let share_from = cfg.share_from.as_deref();
-                let hotspot = mobile_hotspot::Hotspot::start(ssid, passphrase, share_from).await?;
+                let hotspot =
+                    mobile_hotspot::Hotspot::start(ssid, passphrase, share_from, cfg.band).await?;
                 Ok(Self::Mobile(hotspot))
             }
         }

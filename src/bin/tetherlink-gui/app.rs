@@ -16,7 +16,7 @@ use std::{
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText};
 use tetherlink::{
-    config::{CaptureMode, HotspotMethod},
+    config::{CaptureMode, HotspotBand, HotspotMethod},
     controller::Controller,
     logbuf::{self, LevelControl, LogBuffer},
     mobile_hotspot::{self, Candidate},
@@ -416,6 +416,10 @@ impl App {
             method_picker(ui, &mut self.form.method);
             ui.end_row();
 
+            ui.label("Wi-Fi band");
+            band_picker(ui, &mut self.form.band);
+            ui.end_row();
+
             ui.label("Capture mode");
             capture_picker(ui, &mut self.form.capture);
             ui.end_row();
@@ -434,6 +438,7 @@ impl App {
         if let Some(error) = &self.connections_error {
             ui.label(RichText::new(format!("Network connections not read: {error}")).color(AMBER));
         }
+        ui.weak(BAND_HINT);
         if let Some(hint) = share_hint(&self.form, &self.connections) {
             ui.weak(hint);
         }
@@ -654,6 +659,29 @@ fn method_picker(ui: &mut egui::Ui, method: &mut HotspotMethod) {
         .show_ui(ui, |ui| {
             for choice in [HotspotMethod::MobileHotspot, HotspotMethod::WifiDirect] {
                 ui.selectable_value(method, choice, method_label(choice));
+            }
+        });
+}
+
+const BAND_HINT: &str =
+    "Wi-Fi band applies to Mobile Hotspot only. 2.4 GHz is the most compatible; \
+     5 GHz is faster but may conflict when this PC is itself connected on another 5 GHz channel.";
+
+fn band_label(band: HotspotBand) -> &'static str {
+    match band {
+        HotspotBand::Auto => "Automatic",
+        HotspotBand::Ghz2_4 => "2.4 GHz",
+        HotspotBand::Ghz5 => "5 GHz",
+        HotspotBand::Ghz6 => "6 GHz",
+    }
+}
+
+fn band_picker(ui: &mut egui::Ui, band: &mut HotspotBand) {
+    egui::ComboBox::from_id_salt("band")
+        .selected_text(band_label(*band))
+        .show_ui(ui, |ui| {
+            for choice in HotspotBand::ALL {
+                ui.selectable_value(band, choice, band_label(choice));
             }
         });
 }

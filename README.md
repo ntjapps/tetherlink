@@ -38,10 +38,14 @@ sent to. That keeps games, voice and video calls working that need a
 "moderate" (type 2) NAT rather than a strict one.
 Internet Connection Sharing's NAT is never turned on by tetherlink (with
 `hotspot.method = "mobile-hotspot"` Windows switches ICS on itself; see
-[Hotspot method](#hotspot-method) for why that does not matter). By default
-(`capture.mode = "forward"`) IP forwarding is enabled on the hotspot
+[Hotspot method](#hotspot-method) for what tetherlink does about that). By
+default (`capture.mode = "forward"`) IP forwarding is enabled on the hotspot
 interface only, so that Windows hands the packets for other hosts to the
 capture; tetherlink takes every one of them and Windows forwards nothing.
+tetherlink is the only thing that delivers packets to the devices: every
+packet toward a device that tetherlink did not send itself (a reply that
+Windows forwards or answers on its own) is captured and dropped, so a device
+never sees a second, conflicting copy of an answer.
 
 - DHCP: requests are captured before Windows sees them and answered by
   tetherlink (see `dhcp.mode`).
@@ -139,14 +143,23 @@ across rebuilds.
   watched.
 - `"wifi-direct"`: tetherlink creates a Wi-Fi Direct legacy access point of its
   own (`hotspot.wifi_direct_connections` applies to this method only).
+  Windows does not switch Internet Connection Sharing on for it. Choose it if
+  Mobile Hotspot does not work on your adapter; if devices keep dropping on an
+  adapter such as the Realtek RTL8822CE, go back to `"mobile-hotspot"`.
 
 Either way tetherlink does the rest itself: it answers DHCP, captures the
 devices' packets and relays them from the PC. With Mobile Hotspot, Windows
-also switches its Internet Connection Sharing on for the hotspot adapter, but
-that is bypassed: tetherlink captures every packet before ICS's NAT sees it
-(that NAT is what leaves devices without internet on some setups, such as with
-a VPN or WARP as the PC's connection), and answers DHCP before ICS does. Be
-aware of the following with `"mobile-hotspot"`:
+also switches its Internet Connection Sharing on for the hotspot adapter, and
+ICS may keep forwarding the devices' traffic (and answering their DNS
+queries) next to tetherlink; with a VPN or WARP as the PC's connection those
+copies take another path, and the device receives answers from the real
+server that it never asked tetherlink for, which resets its connections.
+tetherlink therefore captures every packet toward the devices and drops each
+one that it did not send itself (the `dropped_foreign_reply` counter, and a
+note in the log at Info level the first time), so tetherlink is the only
+router in effect. Packets toward the devices on UDP ports 67 and 68 are left
+alone when `dhcp.mode = "windows"`. Be aware of the following with
+`"mobile-hotspot"`:
 
 - tetherlink sets the Mobile Hotspot's network name and password. They are
   not put back when tetherlink exits (Windows does not allow reading the old
@@ -163,7 +176,8 @@ aware of the following with `"mobile-hotspot"`:
   name only). See [Shared connection](#shared-connection) to choose one
   yourself.
 - `network.subnet` must be `192.168.137.0/24`, the address Windows gives its
-  Mobile Hotspot (the default). Use `"wifi-direct"` for another subnet.
+  Mobile Hotspot (also the default subnet). Use `"wifi-direct"` for another
+  subnet.
 - If the hotspot is turned off in Windows' settings while tetherlink runs, it
   is treated like any other loss of the access point and rebuilt.
 - The radio tuning below applies to both methods.
@@ -285,7 +299,9 @@ connection fails, and the log says what it found. In the `relay stats` lines:
   socket could not be bound to the upstream), `tcp_connect_failed` and
   `tcp_connect_timeout` (connects that failed, and those among them that hung
   until the timeout) and `upstream_not_connected` (attempts refused while the
-  shared connection was down). A WARN with the error is logged for each kind
+  shared connection was down). `dropped_foreign_reply` counts packets toward
+  a device that Windows sent or forwarded and tetherlink dropped (see
+  [Hotspot method](#hotspot-method)); it is not an error. A WARN with the error is logged for each kind
   at most every 30 seconds, and the GUI shows "Upstream not connected" or
   "Upstream errors" under the header. If the numbers keep growing while the
   upstream line looks right, the problem is beyond the PC (its internet
@@ -294,12 +310,26 @@ connection fails, and the log says what it found. In the `relay stats` lines:
 If devices drop off the hotspot now and then (a phone reports "IP
 configuration failure" or "no internet" and reconnects or gives up), check
 whether `hotspot.method` is `"wifi-direct"`: that kind of access point was
-seen to lose its devices every few minutes on some adapters, and
-`"mobile-hotspot"` (the default) does not. With `"wifi-direct"`, also check
+seen to lose its devices every few minutes on some adapters (a Realtek
+RTL8822CE, for example), and `"mobile-hotspot"` (the default) does not. With
+`"wifi-direct"`, also check
 `hotspot.wifi_direct_connections`: answering Wi-Fi Direct connection requests
 from nearby devices that never complete was seen to disconnect the other
 devices each time a request timed out, so it is off by default; devices
 joining with the SSID and passphrase do not need it.
+
+### Wi-Fi band
+
+`hotspot.band` (also "Wi-Fi band" in the GUI) chooses the band of the access
+point: `"auto"` (default, Windows chooses), `"2.4ghz"`, `"5ghz"` or `"6ghz"`.
+2.4 GHz is the most compatible with devices; 5 GHz is faster but can conflict
+when the PC itself is connected to Wi-Fi on another 5 GHz channel (the same
+radio can only use one), which Windows reports as "the Wi-Fi band is in use by
+another connection": then pick another band. The setting applies to
+`"mobile-hotspot"` only. If the adapter or Windows does not support the chosen
+band, tetherlink logs a warning and falls back to `"auto"`. Windows has no band
+setting for Wi-Fi Direct: with `"wifi-direct"` a band other than `"auto"` is
+ignored, with a warning.
 
 ### Radio tuning
 
