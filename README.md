@@ -355,7 +355,9 @@ none, it creates one with a randomly generated passphrase.
 - Log: the last 5000 lines. The Level picker above it changes the detail
   while tetherlink runs: Info (the default), Debug (also every failed
   connection and DNS query, the first thing to turn on when something does
-  not work) and Trace. Copy all puts every line, with the version, on the
+  not work) and Trace (also every TCP segment to and from the clients:
+  flags, sequence and acknowledgement numbers, window, size and whether
+  the checksum is valid; it fills the log in a minute or two). Copy all puts every line, with the version, on the
   clipboard. `RUST_LOG` still sets the starting filter when it is set.
 
 Closing the window hides it in the notification area (it may sit under the

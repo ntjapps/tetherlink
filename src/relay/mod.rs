@@ -371,6 +371,17 @@ impl Relay {
                     "relaying a captured packet"
                 );
                 packet::fix_checksums(&mut packet);
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    if let Some(tcp) =
+                        packet::parse_ipv4(&packet).and_then(|ip| packet::tcp_summary(&ip))
+                    {
+                        tracing::trace!(
+                            "from client {:?}:{} -> {:?}:{} [{}] seq={} ack={} win={} len={} mss={:?} wscale={:?}",
+                            src, tcp.src_port, dst, tcp.dst_port, tcp.flags, tcp.seq, tcp.ack,
+                            tcp.window, tcp.payload, tcp.mss, tcp.window_scale
+                        );
+                    }
+                }
                 self.to_stack
                     .send(packet)
                     .await
