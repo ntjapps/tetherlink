@@ -209,6 +209,8 @@ mod win {
     // (WinDivert 2.2 `windivert.h`; MSVC allocates bit-fields from the least
     // significant bit).
     const ADDR_OUTBOUND: u32 = 1 << 17;
+    /// IPChecksum, TCPChecksum, UDPChecksum: the checksums are already valid.
+    const ADDR_CHECKSUMS_VALID: u32 = (1 << 21) | (1 << 22) | (1 << 23);
 
     /// `WINDIVERT_ADDRESS` of WinDivert 2.2: 80 bytes. `data` is the layer
     /// union (at the network layer `IfIdx` then `SubIfIdx`, both u32).
@@ -238,8 +240,9 @@ mod win {
         }
 
         /// An address for injecting a packet toward the clients. The checksum
-        /// flags stay clear, so the driver recomputes the IP, TCP and UDP
-        /// checksums of what it sends.
+        /// flags are set: tetherlink computes valid IP, TCP and UDP checksums
+        /// itself, so neither the driver nor the network card's checksum
+        /// offload has to touch them.
         ///
         /// On the network layer the packet is injected into the outbound path
         /// and the interface fields are ignored: the route to the client picks
@@ -248,7 +251,7 @@ mod win {
         /// hotspot's).
         fn outbound(layer: Layer, hotspot_if: u32) -> Self {
             let mut address = Self::zeroed();
-            address.flags = ADDR_OUTBOUND;
+            address.flags = ADDR_OUTBOUND | ADDR_CHECKSUMS_VALID;
             if layer == Layer::Forward {
                 address.flags |= LAYER_NETWORK_FORWARD as u32;
                 address.data[..4].copy_from_slice(&hotspot_if.to_ne_bytes());
@@ -620,6 +623,10 @@ mod win {
                 Layer::Forward if handles.forward.is_some() => &forward,
                 _ => &network,
             };
+            tracing::trace!(
+                "to client ({layer:?} layer) {}",
+                crate::packet::describe(&packet)
+            );
             let mut sent = 0u32;
             // SAFETY: the packet and address are valid for the call.
             let ok = unsafe {
@@ -657,16 +664,17 @@ mod win {
             let address = Address::outbound(Layer::Network, 7);
             assert_eq!(size_of::<Address>(), 80);
             // Outbound is the 10th bit of the flag word after Layer:8, Event:8,
-            // Sniffed:1: bit 17.
-            assert_eq!(address.flags, 0x2_0000);
+            // Sniffed:1: bit 17. IPChecksum, TCPChecksum, UDPChecksum: bits
+            // 21-23.
+            assert_eq!(address.flags, 0xE2_0000);
             assert_eq!(Address::zeroed().flags, 0);
         }
 
         #[test]
         fn forward_injection_names_the_hotspot_interface() {
             let address = Address::outbound(Layer::Forward, 0x0102_0304);
-            // Layer 1 (network forward), outbound.
-            assert_eq!(address.flags, 0x2_0001);
+            // Layer 1 (network forward), outbound, checksums valid.
+            assert_eq!(address.flags, 0xE2_0001);
             assert_eq!(address.data[..4], 0x0102_0304u32.to_ne_bytes());
             assert_eq!(address.data[4..8], [0; 4], "SubIfIdx is 0");
             // The network layer ignores the interface.
