@@ -41,6 +41,8 @@ use crate::{
     netif, radio,
     relay::{Relay, RelayConfig},
     status::{Phase, StatusHandle},
+    upstream::{Lookup, OwnAddrs, Resolved, Upstream},
+    version,
 };
 
 /// How long to wait for the hotspot's virtual adapter to come up.
@@ -141,6 +143,7 @@ async fn serve_inner(
 ) -> Result<()> {
     // `shutdown` is raced against the whole startup and run, so a stop request
     // at any point still unwinds through every cleanup guard.
+    info!("tetherlink {} starting", version::display());
 
     // A run that was killed in forward mode may have left forwarding enabled.
     if let Err(e) = forwarding::recover(&SystemInterfaces, &forwarding::marker_path(&lease_path)) {
@@ -305,30 +308,29 @@ async fn session(
     let _address = netif::assign_address(&adapter, gateway, subnet.prefix)?;
 
     let adapters_now = netif::list_adapters()?;
-    let own_addrs = own_addresses(&adapters_now, &adapter);
-    let egress = match cfg.hotspot.share_from.as_deref() {
-        Some(name) => {
-            let egress = resolve_egress(name, &mobile_hotspot::connections()?, &adapters_now)?;
-            info!(
-                connection = name,
-                if_index = egress.if_index,
-                address = %egress.addr,
-                "clients' traffic leaves through this connection"
-            );
-            Some(egress)
-        }
-        None => None,
+    let share_from = cfg.hotspot.share_from.clone();
+    if let Some(name) = share_from.as_deref() {
+        // A name that matches no connection is a configuration error, reported
+        // at once. A connection that exists but is not connected is not: the
+        // relay waits for it (see `upstream`).
+        mobile_hotspot::find(&mobile_hotspot::connections()?, name)?;
+    }
+    let resolver = {
+        let (name, hotspot) = (share_from.clone(), adapter.clone());
+        move || read_upstream(name.as_deref(), &hotspot, gateway)
     };
+    let initial = resolver().unwrap_or_else(|| Resolved {
+        own: Some(own_addresses(&adapters_now, &adapter)),
+        ..Resolved::of(match &share_from {
+            Some(_) => Lookup::Unavailable("the network configuration could not be read".into()),
+            None => Lookup::Automatic(None),
+        })
+    });
+    let upstream = Upstream::new(share_from, initial, OwnAddrs::default(), Box::new(resolver));
+    upstream.log_initial();
     let filters = divert::Filters::new(cfg.capture.mode, adapter.if_index, subnet, cfg.dhcp.mode);
     let (wire, capture) = divert::open(&filters, adapter.if_index)?;
-    let dns = Arc::new(
-        Dns::new({
-            let hotspot_if = adapter.if_index;
-            let preferred = egress.map(|e| e.if_index);
-            move || dns::system_servers(hotspot_if, gateway, preferred)
-        })
-        .with_egress(egress),
-    );
+    let dns = Arc::new(Dns::new(upstream.clone()));
     info!(
         servers = %dns.servers().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
         "DNS servers clients' queries are forwarded to"
@@ -345,8 +347,7 @@ async fn session(
             dhcp: cfg.dhcp.mode,
             capture: cfg.capture.mode,
             udp_idle: Duration::from_secs(cfg.udp.idle_timeout_secs),
-            own_addrs,
-            egress,
+            upstream,
         },
         dns,
     )?;
@@ -416,38 +417,95 @@ fn own_addresses(
         .collect()
 }
 
+/// An address of an adapter fit to send from: the adapter is up, the address
+/// is not link-local, unspecified or loopback, and it is not still tentative
+/// or a duplicate.
+fn usable_address(adapter: &netif::AdapterInfo) -> Option<Ipv4Addr> {
+    if !adapter.oper_up {
+        return None;
+    }
+    adapter.ipv4.iter().map(|(addr, _)| *addr).find(|addr| {
+        !addr.is_link_local()
+            && !addr.is_unspecified()
+            && !addr.is_loopback()
+            && !adapter.not_ready.contains(addr)
+    })
+}
+
 /// The interface and address of the network connection named `name`, which
-/// the relayed traffic is to leave through.
-fn resolve_egress(
+/// the relayed traffic is to leave through; the reason in words when it cannot
+/// be used now.
+fn shared_egress(
     name: &str,
     connections: &[Candidate],
     adapters: &[netif::AdapterInfo],
-) -> Result<Egress> {
-    let connection = mobile_hotspot::find(connections, name)?;
+) -> std::result::Result<Egress, String> {
+    let connection = mobile_hotspot::find(connections, name).map_err(|e| e.to_string())?;
     let adapter = connection
         .luid
         .and_then(|luid| adapters.iter().find(|a| a.luid == luid))
-        .with_context(|| {
+        .ok_or_else(|| {
             format!(
                 "the network adapter of \"{}\" was not found",
                 connection.name
             )
         })?;
-    let addr = adapter
-        .ipv4
-        .iter()
-        .map(|(addr, _)| *addr)
-        .find(|addr| !addr.is_link_local() && !addr.is_unspecified())
-        .with_context(|| {
-            format!(
-                "\"{}\" has no IPv4 address yet: connect it first, or choose another \
-                 connection to share",
-                connection.name
-            )
-        })?;
+    let addr = usable_address(adapter).ok_or_else(|| {
+        format!(
+            "\"{}\" has no IPv4 address (not connected, or still getting one)",
+            connection.name
+        )
+    })?;
     Ok(Egress {
         if_index: adapter.if_index,
         addr,
+    })
+}
+
+/// The interface and address the default route uses, for display and for
+/// noticing that it moved; never the hotspot's own adapter.
+fn route_egress(
+    default_if: Option<u32>,
+    adapters: &[netif::AdapterInfo],
+    hotspot: &netif::AdapterInfo,
+) -> Option<Egress> {
+    let adapter = adapters
+        .iter()
+        .find(|a| Some(a.if_index) == default_if && a.luid != hotspot.luid)?;
+    Some(Egress {
+        if_index: adapter.if_index,
+        addr: usable_address(adapter)?,
+    })
+}
+
+/// What the system says the upstream is now (see `upstream`), read on a
+/// blocking thread: the adapter list, with a shared connection only the name
+/// to adapter mapping of its profile, and the DNS servers that go with the
+/// result. None when the adapters cannot be read.
+fn read_upstream(
+    share_from: Option<&str>,
+    hotspot: &netif::AdapterInfo,
+    gateway: Ipv4Addr,
+) -> Option<Resolved> {
+    let adapters = netif::list_adapters().ok()?;
+    let lookup = match share_from {
+        Some(name) => {
+            let connections = mobile_hotspot::connections_named(name).ok()?;
+            match shared_egress(name, &connections, &adapters) {
+                Ok(egress) => Lookup::Connected(egress),
+                Err(reason) => Lookup::Unavailable(reason),
+            }
+        }
+        None => Lookup::Automatic(route_egress(dns::default_route_if(), &adapters, hotspot)),
+    };
+    let preferred = match &lookup {
+        Lookup::Connected(egress) => Some(egress.if_index),
+        _ => None,
+    };
+    Some(Resolved {
+        lookup,
+        own: Some(own_addresses(&adapters, hotspot)),
+        dns: Some(dns::system_servers(hotspot.if_index, gateway, preferred)),
     })
 }
 
@@ -501,6 +559,7 @@ impl Shutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netif::AdapterInfo;
 
     const CONFIG: &str = "[hotspot]\nssid = \"test-net\"\npassphrase = \"long-enough-pass\"\n";
 
@@ -521,6 +580,7 @@ mod tests {
             description: String::new(),
             oper_up: true,
             ipv4: addrs.iter().map(|a| (Ipv4Addr::from(*a), 24)).collect(),
+            not_ready: Vec::new(),
         }
     }
 
@@ -547,7 +607,7 @@ mod tests {
             connection("Cable", Some(11)),
             connection("Ghost", None),
         ];
-        let egress = resolve_egress("home wi-fi", &connections, &adapters).unwrap();
+        let egress = shared_egress("home wi-fi", &connections, &adapters).unwrap();
         assert_eq!(
             egress,
             Egress {
@@ -556,17 +616,66 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_egress("Phone", &connections, &adapters)
+            shared_egress("Phone", &connections, &adapters)
                 .unwrap()
                 .addr,
             Ipv4Addr::new(10, 0, 0, 2)
         );
-        let err = resolve_egress("Cable", &connections, &adapters).unwrap_err();
-        assert!(err.to_string().contains("no IPv4 address"), "{err}");
-        let err = resolve_egress("Ghost", &connections, &adapters).unwrap_err();
-        assert!(err.to_string().contains("adapter"), "{err}");
-        let err = resolve_egress("Cafe", &connections, &adapters).unwrap_err();
-        assert!(err.to_string().contains("Home Wi-Fi, Phone"), "{err}");
+        let err = shared_egress("Cable", &connections, &adapters).unwrap_err();
+        assert!(err.contains("no IPv4 address"), "{err}");
+        let err = shared_egress("Ghost", &connections, &adapters).unwrap_err();
+        assert!(err.contains("adapter"), "{err}");
+        let err = shared_egress("Cafe", &connections, &adapters).unwrap_err();
+        assert!(err.contains("Home Wi-Fi, Phone"), "{err}");
+    }
+
+    #[test]
+    fn a_reconnect_with_a_new_address_or_index_is_seen_by_the_next_reading() {
+        let connections = [connection("Home Wi-Fi", Some(7))];
+        let before = [adapter(7, &[[192, 168, 1, 50]])];
+        let first = shared_egress("Home Wi-Fi", &connections, &before).unwrap();
+        // New lease.
+        let leased = [adapter(7, &[[192, 168, 1, 77]])];
+        let second = shared_egress("Home Wi-Fi", &connections, &leased).unwrap();
+        assert_eq!(second.addr, Ipv4Addr::new(192, 168, 1, 77));
+        assert_eq!(second.if_index, first.if_index);
+        // The adapter came back with another index and the profile followed it.
+        let moved = [AdapterInfo {
+            if_index: 12,
+            ..adapter(7, &[[192, 168, 1, 77]])
+        }];
+        assert_eq!(
+            shared_egress("Home Wi-Fi", &connections, &moved)
+                .unwrap()
+                .if_index,
+            12
+        );
+        // Disconnected: the adapter has no address any more.
+        let down = [adapter(7, &[])];
+        assert!(shared_egress("Home Wi-Fi", &connections, &down).is_err());
+        // Or it is down, or the new address is not usable yet.
+        let mut off = adapter(7, &[[192, 168, 1, 77]]);
+        off.oper_up = false;
+        assert!(shared_egress("Home Wi-Fi", &connections, &[off]).is_err());
+        let mut tentative = adapter(7, &[[192, 168, 1, 77]]);
+        tentative.not_ready.push(Ipv4Addr::new(192, 168, 1, 77));
+        let err = shared_egress("Home Wi-Fi", &connections, &[tentative]).unwrap_err();
+        assert!(err.contains("no IPv4 address"), "{err}");
+    }
+
+    #[test]
+    fn the_route_is_the_default_route_adapter_but_never_the_hotspot() {
+        let hotspot = adapter(1, &[[192, 168, 137, 1]]);
+        let adapters = [
+            hotspot.clone(),
+            adapter(2, &[[192, 168, 1, 50]]),
+            adapter(3, &[[169, 254, 1, 1]]),
+        ];
+        let got = route_egress(Some(2), &adapters, &hotspot).unwrap();
+        assert_eq!(got.addr, Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(route_egress(Some(1), &adapters, &hotspot), None);
+        assert_eq!(route_egress(Some(3), &adapters, &hotspot), None);
+        assert_eq!(route_egress(None, &adapters, &hotspot), None);
     }
 
     #[test]

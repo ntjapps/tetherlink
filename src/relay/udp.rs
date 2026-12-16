@@ -28,11 +28,7 @@ use super::{
     flows::{is_icmp_feedback, FlowPermit},
     Shared, MTU,
 };
-use crate::{
-    divert::Outgoing,
-    egress::{self, Egress},
-    packet,
-};
+use crate::{divert::Outgoing, packet, upstream::Binding};
 
 /// Datagrams queued from the capture loop to one mapping before more are
 /// dropped (the capture loop never waits on a single client).
@@ -93,14 +89,13 @@ impl Mappings {
         &mut self,
         client: SocketAddrV4,
         first: Datagram,
-        egress: Option<Egress>,
         context: Context,
     ) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
-        let socket = egress::bind_udp(egress, false)?;
+        let (socket, binding) = context.shared.upstream.bind_udp()?;
         let (tx, rx) = mpsc::channel(QUEUE);
         let _ = tx.try_send(first);
         self.by_client.insert(client, tx);
-        Ok(run(client, socket, rx, context))
+        Ok(run(client, socket, binding, rx, context))
     }
 
     /// Forget the mappings that have ended.
@@ -121,9 +116,12 @@ pub struct Context {
     pub permit: FlowPermit,
 }
 
+/// A mapping ends (and the client's next datagram opens a new one) when its
+/// socket no longer matches the upstream, or a send says the route is gone.
 async fn run(
     client: SocketAddrV4,
     socket: UdpSocket,
+    binding: Binding,
     mut from_client: mpsc::Receiver<Datagram>,
     context: Context,
 ) {
@@ -143,14 +141,24 @@ async fn run(
                 let Some(Datagram { dst, payload }) = datagram else {
                     return;
                 };
+                if shared.upstream.is_stale(&binding) {
+                    debug!(%client, "udp mapping closed (the upstream changed)");
+                    return;
+                }
                 if peers.len() < MAX_PEERS {
                     peers.insert(*dst.ip());
                 }
                 if let Err(e) = socket.send_to(&payload, dst).await {
-                    // ICMP feedback for an earlier datagram, a route that is
-                    // briefly gone, a full send buffer: not the mapping's end.
                     shared.counters.udp_send_failed.bump();
                     debug!(%client, %dst, "udp send failed: {e}");
+                    if shared.upstream.udp_send_failed(&e) {
+                        return;
+                    }
+                    // ICMP feedback for an earlier datagram, a full send
+                    // buffer: the mapping stays, but a failed send is not
+                    // activity (a client that keeps sending into a dead
+                    // socket must not keep it alive).
+                    continue;
                 }
             }
             received = socket.recv_from(&mut buffer) => {

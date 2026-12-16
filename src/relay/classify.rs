@@ -1,12 +1,13 @@
 //! What to do with a captured packet: hand it to a gateway service (DHCP), to
 //! the user-space stack, or drop it. Pure, so every rule is unit-tested.
 
-use std::{collections::HashSet, net::Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use crate::{
     config::{CaptureMode, DhcpMode, Subnet},
     divert::Layer,
     packet::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP},
+    upstream::OwnAddrs,
 };
 
 const DNS_PORT: u16 = 53;
@@ -55,8 +56,8 @@ pub struct Rules {
     pub mtu: usize,
     pub dhcp: DhcpMode,
     pub capture: CaptureMode,
-    /// Addresses of this PC's own other interfaces.
-    pub own: HashSet<Ipv4Addr>,
+    /// Addresses of this PC's own other interfaces (kept current).
+    pub own: OwnAddrs,
 }
 
 impl Rules {
@@ -184,7 +185,9 @@ mod tests {
             mtu: 1500,
             dhcp,
             capture: CaptureMode::Local,
-            own: HashSet::from([Ipv4Addr::new(192, 168, 1, 50)]),
+            own: OwnAddrs::new(std::collections::HashSet::from([Ipv4Addr::new(
+                192, 168, 1, 50,
+            )])),
         }
     }
 

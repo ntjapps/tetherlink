@@ -36,6 +36,9 @@ pub struct AdapterInfo {
     pub oper_up: bool,
     /// Configured IPv4 addresses with their prefix length.
     pub ipv4: Vec<(Ipv4Addr, u8)>,
+    /// Of `ipv4`, the addresses that cannot be used yet: still tentative
+    /// (duplicate address detection running) or found to be a duplicate.
+    pub not_ready: Vec<Ipv4Addr>,
 }
 
 impl AdapterInfo {
@@ -240,8 +243,8 @@ mod win {
                 Ndis::{IfOperStatusUp, NET_LUID_LH},
             },
             Networking::WinSock::{
-                IpDadStatePreferred, IpPrefixOriginManual, NlsoManual, AF_INET, IN_ADDR, IN_ADDR_0,
-                SOCKADDR_IN,
+                IpDadStateDeprecated, IpDadStatePreferred, IpPrefixOriginManual, NlsoManual,
+                AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN,
             },
             System::Services::{
                 CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -328,6 +331,7 @@ mod win {
                 description: unsafe { pwstr_to_string(a.Description) },
                 oper_up: a.OperStatus == IfOperStatusUp,
                 ipv4: unsafe { read_ipv4(a.FirstUnicastAddress) },
+                not_ready: unsafe { read_not_ready(a.FirstUnicastAddress) },
             });
             current = a.Next;
         }
@@ -346,6 +350,25 @@ mod win {
                 let sin = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
                 let raw = unsafe { sin.sin_addr.S_un.S_addr };
                 addrs.push((Ipv4Addr::from(raw.to_ne_bytes()), u.OnLinkPrefixLength));
+            }
+            current = u.Next;
+        }
+        addrs
+    }
+
+    /// # Safety
+    /// `first` must be null or head a valid unicast address list.
+    unsafe fn read_not_ready(first: *const IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<Ipv4Addr> {
+        let mut addrs = Vec::new();
+        let mut current = first;
+        while !current.is_null() {
+            let u = unsafe { &*current };
+            let sockaddr = u.Address.lpSockaddr;
+            let ready = u.DadState == IpDadStatePreferred || u.DadState == IpDadStateDeprecated;
+            if !ready && !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
+                let sin = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+                let raw = unsafe { sin.sin_addr.S_un.S_addr };
+                addrs.push(Ipv4Addr::from(raw.to_ne_bytes()));
             }
             current = u.Next;
         }
@@ -478,6 +501,7 @@ mod tests {
             description: desc.to_owned(),
             oper_up: up,
             ipv4: vec![],
+            not_ready: vec![],
         }
     }
 

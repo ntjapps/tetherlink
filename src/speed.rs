@@ -164,6 +164,7 @@ mod tests {
                 up_bytes: up,
                 down_bytes: down,
                 active_flows: 0,
+                idle_secs: 0,
             })
             .collect();
         Snapshot {

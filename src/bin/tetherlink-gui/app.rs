@@ -22,7 +22,9 @@ use tetherlink::{
     mobile_hotspot::{self, Candidate},
     settings::Settings,
     speed::{human_speed, SpeedMeter},
-    status::{human_bytes, ClientRow, Phase, Snapshot, StatusHandle},
+    status::{
+        human_bytes, ClientRow, Phase, Snapshot, StatusHandle, UpstreamHealth, UpstreamStatus,
+    },
 };
 
 use crate::{
@@ -249,6 +251,11 @@ impl App {
             let color = if active { AMBER } else { RED };
             ui.label(RichText::new(detail).color(color));
         }
+        if snapshot.phase == Phase::Running {
+            if let Some(upstream) = &snapshot.upstream {
+                upstream_line(ui, upstream);
+            }
+        }
     }
 
     fn start_stop_button(&mut self, ui: &mut egui::Ui, phase: &Phase) {
@@ -359,7 +366,7 @@ impl App {
         }
         egui::Grid::new("devices")
             .striped(true)
-            .num_columns(8)
+            .num_columns(9)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
                 let titles = [
@@ -371,6 +378,7 @@ impl App {
                     "Total down",
                     "Total up",
                     "Flows",
+                    "Last seen",
                 ];
                 for title in titles {
                     ui.strong(title);
@@ -503,6 +511,11 @@ impl eframe::App for App {
             ui.add_space(4.0);
             self.header(ui, &snapshot);
             ui.add_space(4.0);
+        });
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.weak(format!("tetherlink {}", tetherlink::version::display()));
+            ui.add_space(2.0);
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.quit_deadline.is_some() {
@@ -655,15 +668,56 @@ fn share_hint(form: &Settings, connections: &[Candidate]) -> Option<&'static str
     )
 }
 
+/// How long ago a device was last heard from: "now" while it is talking, then
+/// "idle 75 s" or "idle 2 min" until it drops off the list.
+fn last_seen_label(row: &ClientRow) -> String {
+    match row.idle_secs {
+        0..=9 => "now".to_owned(),
+        s if !row.is_idle() => format!("{s} s ago"),
+        s if s < 120 => format!("idle {s} s"),
+        s => format!("idle {} min", s / 60),
+    }
+}
+
+/// Where the devices' traffic leaves through, and a warning when that does not
+/// work: a shared connection that is down, or connections that keep failing.
+fn upstream_line(ui: &mut egui::Ui, upstream: &UpstreamStatus) {
+    match &upstream.health {
+        UpstreamHealth::Healthy => {
+            ui.weak(format!("Upstream: {}", upstream.description));
+        }
+        UpstreamHealth::NotConnected(why) => {
+            let text = format!(
+                "Upstream not connected: {why}. Devices have no internet until it is back."
+            );
+            ui.label(RichText::new(text).color(RED));
+        }
+        UpstreamHealth::Failing(error) => {
+            let text = format!("Upstream errors ({}): {error}", upstream.description);
+            ui.label(RichText::new(text).color(AMBER));
+        }
+    }
+}
+
 fn device_row(ui: &mut egui::Ui, row: &ClientRow, speed: &SpeedMeter) {
     let current = speed.client(row.ip);
-    ui.monospace(row.ip.to_string());
-    ui.monospace(row.mac.as_deref().unwrap_or("-"));
-    ui.label(row.hostname.as_deref().unwrap_or("-"));
-    ui.label(human_speed(current.down));
-    ui.label(human_speed(current.up));
-    ui.label(human_bytes(row.up_bytes));
-    ui.label(human_bytes(row.down_bytes));
-    ui.label(row.active_flows.to_string());
+    // A device that has gone quiet is greyed out until it leaves the list.
+    let tint = |text: String| {
+        let text = RichText::new(text);
+        if row.is_idle() {
+            text.weak()
+        } else {
+            text
+        }
+    };
+    ui.label(tint(row.ip.to_string()).monospace());
+    ui.label(tint(row.mac.as_deref().unwrap_or("-").to_owned()).monospace());
+    ui.label(tint(row.hostname.as_deref().unwrap_or("-").to_owned()));
+    ui.label(tint(human_speed(current.down)));
+    ui.label(tint(human_speed(current.up)));
+    ui.label(tint(human_bytes(row.up_bytes)));
+    ui.label(tint(human_bytes(row.down_bytes)));
+    ui.label(tint(row.active_flows.to_string()));
+    ui.label(tint(last_seen_label(row)));
     ui.end_row();
 }
