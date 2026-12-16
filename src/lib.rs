@@ -31,3 +31,5 @@ pub mod settings;
 pub mod speed;
 pub mod start;
 pub mod status;
+mod upstream;
+pub mod version;

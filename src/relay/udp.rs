@@ -28,11 +28,7 @@ use super::{
     flows::{is_icmp_feedback, FlowPermit},
     Shared, MTU,
 };
-use crate::{
-    divert::Outgoing,
-    egress::{self, Egress},
-    packet,
-};
+use crate::{divert::Outgoing, packet};
 
 /// Datagrams queued from the capture loop to one mapping before more are
 /// dropped (the capture loop never waits on a single client).
@@ -93,10 +89,9 @@ impl Mappings {
         &mut self,
         client: SocketAddrV4,
         first: Datagram,
-        egress: Option<Egress>,
         context: Context,
     ) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
-        let socket = egress::bind_udp(egress, false)?;
+        let socket = context.shared.upstream.bind_udp()?;
         let (tx, rx) = mpsc::channel(QUEUE);
         let _ = tx.try_send(first);
         self.by_client.insert(client, tx);

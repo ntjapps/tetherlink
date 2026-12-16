@@ -8,7 +8,11 @@ use clap::{Parser, Subcommand};
 use tetherlink::{clients, config, start};
 
 #[derive(Parser)]
-#[command(name = "tetherlink", version, about)]
+#[command(
+    name = "tetherlink",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TETHERLINK_GIT_HASH"), ")"),
+    about
+)]
 struct Cli {
     /// Path to the config file [default: tetherlink.toml next to the executable]
     #[arg(short, long, global = true)]

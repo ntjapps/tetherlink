@@ -169,8 +169,14 @@ pick it under Settings > Shared connection in the GUI, or set
 `hotspot.share_from = "<connection name>"` (the name shown in Settings >
 Network). Every relayed connection, DNS query and ping then leaves through
 that connection (bound to its address and interface), and the DNS servers of
-that connection are asked first. The connection must have an IPv4 address
-when the hotspot starts. With `"mobile-hotspot"` Windows is asked to share it
+that connection are asked first. The connection is looked up again every 10
+seconds (and at once when a connection to it fails), so a Wi-Fi reconnect, a
+new DHCP lease or an adapter that comes back with another interface number is
+picked up without restarting. While the chosen connection is down or has no
+IPv4 address the log says so once and the devices have no internet; tetherlink
+waits for it and does not switch to another connection on its own (only
+the automatic choice follows Windows' routing). A name that matches no
+connection at all is refused at start. With `"mobile-hotspot"` Windows is asked to share it
 too; when it may not (VPNs and tunnels often cannot be shared by Windows),
 Mobile Hotspot runs on another connection and the traffic still leaves
 through the chosen one.
@@ -252,6 +258,28 @@ has more than one connection (Wi-Fi and Ethernet, a VPN), choose the
 one: sites that see a device's requests arrive from changing addresses tend to
 ask it to verify again.
 
+If devices lose the internet after the PC's own connection changed (Wi-Fi
+reconnect, roaming, wake from sleep, a new network), nothing needs doing:
+the upstream connection, the DNS servers and the PC's own addresses are read
+again every 10 seconds and when a connection fails, and the log says what it
+found. In the `relay stats` lines:
+
+- `upstream: Home Wi-Fi, 192.168.1.50, if 7` is where the devices' traffic
+  leaves now (`automatic, ...` follows Windows' routing). `not connected (...)`
+  means the shared connection is down or has no IPv4 address.
+- `upstream changed: A -> B`, `shared connection "X" is not connected (...);
+  waiting for it` and `... is connected again` are logged once per change.
+- `details:` lists what failed on the way out, when it is not zero:
+  `dns_failed` (DNS queries no server answered), `udp_open_failed` (a UDP
+  socket could not be bound to the upstream), `tcp_connect_failed` and
+  `tcp_connect_timeout` (connects that failed, and those among them that hung
+  until the timeout) and `upstream_not_connected` (attempts refused while the
+  shared connection was down). A WARN with the error is logged for each kind
+  at most every 30 seconds, and the GUI shows "Upstream not connected" or
+  "Upstream errors" under the header. If the numbers keep growing while the
+  upstream line looks right, the problem is beyond the PC (its internet
+  connection or its DNS servers).
+
 If devices drop off the hotspot now and then (a phone reports "IP
 configuration failure" or "no internet" and reconnects or gives up), check
 whether `hotspot.method` is `"wifi-direct"`: that kind of access point was
@@ -286,7 +314,10 @@ writes `tetherlink.toml` in its own folder; on the first start, when there is
 none, it creates one with a randomly generated passphrase.
 
 - Header: the state (stopped, starting, running, restarting, stopping; a
-  failure is shown with its reason) and a Start/Stop button. Starting and
+  failure is shown with its reason) and a Start/Stop button. While running, a
+  line shows the connection the traffic leaves through, in red when the shared
+  connection is not connected and in amber when upstream connections keep
+  failing. Starting and
   stopping never freeze the window.
 - Hotspot: the network name and the passphrase, which is hidden until you
   press Show. Copy puts the passphrase on the clipboard, where other programs
@@ -298,9 +329,11 @@ none, it creates one with a randomly generated passphrase.
   download and upload speed, bytes received and sent and open flows,
   refreshed every second. Speeds are in bits per second, averaged over the
   last few seconds; they measure what the devices actually use, not the
-  connection's capacity. A device counts as connected while it has had
-  traffic in the last minute or was given or renewed an address during this
-  run.
+  connection's capacity. A device counts as connected while it is
+  listed: it drops off the list after 3 minutes without a packet from it (or
+  an address request), is greyed out as idle after one minute, and the "Last
+  seen" column says how long ago it was heard. A phone that is only asleep
+  comes back with its next packet.
 - Settings: network name, passphrase, hotspot method, capture mode and the
   [shared connection](#shared-connection) (a list of the PC's network
   connections; Refresh reads it again). They are checked with
@@ -318,6 +351,10 @@ menu has Open, Start/Stop and Quit. Quit stops the hotspot with the same
 cleanup as Ctrl+C in `tetherlink start` (capture first, forwarding restored,
 access point stopped) and then exits, waiting at most ten seconds. Logging
 off or shutting down Windows stops the hotspot the same way.
+
+The footer shows the version and the commit the build was made from, for
+example `tetherlink v0.4.1 (abc1234)` (`-dirty` for uncommitted changes); the
+same is in `tetherlink --version` and the first log line.
 
 Only one hotspot can run at a time: if `tetherlink start` or another window is
 already running, the second one says so instead of starting.
