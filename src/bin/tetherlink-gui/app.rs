@@ -18,7 +18,7 @@ use eframe::egui::{self, Color32, RichText};
 use tetherlink::{
     config::{CaptureMode, HotspotMethod},
     controller::Controller,
-    logbuf::LogBuffer,
+    logbuf::{self, LevelControl, LogBuffer},
     mobile_hotspot::{self, Candidate},
     settings::Settings,
     speed::{human_speed, SpeedMeter},
@@ -52,6 +52,7 @@ pub struct App {
     controller: Controller,
     status: StatusHandle,
     logs: LogBuffer,
+    log_level: LevelControl,
     config_path: PathBuf,
     /// None when Windows refused the tray icon: closing the window then quits.
     tray: Option<Tray>,
@@ -88,6 +89,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         controller: Controller,
         logs: LogBuffer,
+        log_level: LevelControl,
         settings: Result<Settings>,
     ) -> Self {
         let window = Window::of(cc);
@@ -113,6 +115,7 @@ impl App {
             config_path: controller.config_path().to_path_buf(),
             controller,
             logs,
+            log_level,
             tray,
             form: saved.clone(),
             running_with: None,
@@ -487,6 +490,8 @@ impl App {
             self.shown_log_pushed = pushed;
         }
         ui.horizontal(|ui| {
+            ui.label("Level");
+            self.level_picker(ui);
             ui.weak(format!("{} lines", self.shown_log.len()));
             if ui
                 .small_button("Copy all")
@@ -497,12 +502,49 @@ impl App {
                 ui.ctx().copy_text(self.logs.text(&header));
             }
         });
+        // Only the rows in view are laid out: the log keeps thousands of
+        // lines at debug level.
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
         let area = egui::ScrollArea::vertical().id_salt("log");
-        area.max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-            for line in &self.shown_log {
-                ui.monospace(line.as_str());
+        area.max_height(220.0).stick_to_bottom(true).show_rows(
+            ui,
+            row_height,
+            self.shown_log.len(),
+            |ui, rows| {
+                for line in &self.shown_log[rows] {
+                    ui.monospace(line.as_str());
+                }
+            },
+        );
+    }
+
+    fn level_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.log_level.current();
+        let selected = current.map_or("RUST_LOG", logbuf::Level::label);
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("log_level")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for level in logbuf::Level::ALL {
+                    if ui
+                        .selectable_label(current == Some(level), level.label())
+                        .clicked()
+                    {
+                        chosen = Some(level);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Debug also logs every failed connection and DNS query; use it to find why \
+                 something does not work, then switch back to Info",
+            );
+        if let Some(level) = chosen.filter(|&level| Some(level) != current) {
+            match self.log_level.set(level) {
+                Ok(()) => tracing::info!("log level set to {}", level.label()),
+                Err(e) => tracing::warn!("could not change the log level: {e}"),
             }
-        });
+        }
     }
 }
 

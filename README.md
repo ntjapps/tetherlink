@@ -262,7 +262,7 @@ not get an address at all. If `capture.mode` is set to `"local"`, set it to
 If pages keep asking devices to prove they are human (Cloudflare and similar
 checks), games lose their connection or voice calls drop, look at the
 `relay stats` lines in the log: a growing `capture queue overflow` means
-tetherlink could not keep up; set `RUST_LOG=tetherlink=debug` to see the
+tetherlink could not keep up; set the GUI's log Level to Debug (or `RUST_LOG=tetherlink=debug`) to see the
 UDP counters (`udp_queue_full`, `udp_send_failed`, `udp_filtered`). If the PC
 has more than one connection (Wi-Fi and Ethernet, a VPN), choose the
 [shared connection](#shared-connection) so all traffic leaves through the same
@@ -352,8 +352,11 @@ none, it creates one with a randomly generated passphrase.
   other settings and the comments in the file are kept, and a missing file is
   created from the example. The passphrase of the example config is refused.
   Changes apply the next time the hotspot starts.
-- Log: the last 500 lines at info level and above (set `RUST_LOG` for more
-  detail).
+- Log: the last 5000 lines. The Level picker above it changes the detail
+  while tetherlink runs: Info (the default), Debug (also every failed
+  connection and DNS query, the first thing to turn on when something does
+  not work) and Trace. Copy all puts every line, with the version, on the
+  clipboard. `RUST_LOG` still sets the starting filter when it is set.
 
 Closing the window hides it in the notification area (it may sit under the
 arrow). The tray icon turns green while the hotspot runs, its tooltip shows
