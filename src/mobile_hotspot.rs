@@ -119,6 +119,21 @@ pub fn connections() -> Result<Vec<Candidate>> {
     }
 }
 
+/// The PC's network connections as `connections` lists them, but cheap: only
+/// the one named `name` gets its adapter (LUID) looked up, the others carry
+/// just their name. For reading a known connection again and again.
+pub fn connections_named(name: &str) -> Result<Vec<Candidate>> {
+    #[cfg(windows)]
+    {
+        win::connections_named(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(Vec::new())
+    }
+}
+
 /// The connection named `name` (ignoring case), or an error that lists the
 /// connections there are.
 pub fn find<'a>(candidates: &'a [Candidate], name: &str) -> Result<&'a Candidate> {
@@ -439,6 +454,13 @@ mod win {
     /// it. Nothing here fails the whole list: a profile whose properties
     /// cannot be read is described with what could be.
     fn profiles() -> Result<Vec<(Candidate, ConnectionProfile)>> {
+        Ok(profile_list()?
+            .into_iter()
+            .map(|(profile, is_internet)| (describe(&profile, is_internet), profile))
+            .collect())
+    }
+
+    fn profile_list() -> Result<Vec<(ConnectionProfile, bool)>> {
         let mut all: Vec<(ConnectionProfile, bool)> = Vec::new();
         if let Ok(internet) = NetworkInformation::GetInternetConnectionProfile() {
             all.push((internet, true));
@@ -448,9 +470,29 @@ mod win {
                 all.push((profile, false));
             }
         }
-        Ok(all
+        Ok(all)
+    }
+
+    /// Like `connections`, without asking every profile for its tethering
+    /// capability and connectivity: only the profile named `name` is mapped to
+    /// its adapter.
+    pub(super) fn connections_named(name: &str) -> Result<Vec<Candidate>> {
+        // SAFETY: plain COM/WinRT initialisation call with a valid flag; an
+        // error means the thread was initialised already, which is fine.
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        Ok(profile_list()?
             .into_iter()
-            .map(|(profile, is_internet)| (describe(&profile, is_internet), profile))
+            .map(|(profile, is_internet)| {
+                let profile_name = profile.ProfileName().unwrap_or_default().to_string();
+                let wanted = profile_name.eq_ignore_ascii_case(name);
+                Candidate {
+                    luid: wanted.then(|| adapter_luid(&profile)).flatten(),
+                    name: profile_name,
+                    is_internet,
+                    level: Level::None,
+                    tethering: Tethering::Unknown,
+                }
+            })
             .collect())
     }
 

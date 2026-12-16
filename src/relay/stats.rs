@@ -1,7 +1,7 @@
 //! Packet and per-client counters, and the summary lines logged from them.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::Ipv4Addr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -189,55 +189,75 @@ struct Entry {
     last_heard: Instant,
 }
 
+/// Addresses remembered as already announced (see `ClientTable`), at most.
+const MAX_ANNOUNCED: usize = 4096;
+
+#[derive(Debug, Default)]
+struct Table {
+    clients: BTreeMap<Ipv4Addr, Entry>,
+    /// Addresses whose first packet was reported this run, so a client that
+    /// was forgotten and comes back is not reported as new again. Bounded:
+    /// past the cap an address is reported again, which is harmless.
+    announced: HashSet<Ipv4Addr>,
+}
+
 /// Byte and flow counters per client address. A client is added by its first
 /// packet and forgotten by `prune` once it has been silent for long enough, so
 /// the table stays as small as the set of devices around.
 #[derive(Debug, Default)]
 pub struct ClientTable {
-    clients: Mutex<BTreeMap<Ipv4Addr, Entry>>,
+    table: Mutex<Table>,
 }
 
 impl ClientTable {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<Ipv4Addr, Entry>> {
-        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Count a packet from a client. True the first time the client is seen.
+    /// Count a packet from a client. True the first time the client is seen
+    /// in this run (not again after it was forgotten and came back).
     pub fn record_up(&self, ip: Ipv4Addr, bytes: usize) -> bool {
         self.record_up_at(ip, bytes, Instant::now())
     }
 
     pub fn record_up_at(&self, ip: Ipv4Addr, bytes: usize, now: Instant) -> bool {
-        let mut clients = self.lock();
-        let entry = clients.entry(ip).or_insert(Entry {
+        let table = &mut *self.lock();
+        let created = !table.clients.contains_key(&ip);
+        let entry = table.clients.entry(ip).or_insert(Entry {
             stats: ClientStats::default(),
             last_heard: now,
         });
-        let c = &mut entry.stats;
-        let first = c.up_packets == 0 && c.down_packets == 0;
-        c.up_packets += 1;
-        c.up_bytes += bytes as u64;
+        entry.stats.up_packets += 1;
+        entry.stats.up_bytes += bytes as u64;
         entry.last_heard = now;
-        first
+        if !created {
+            return false;
+        }
+        if table.announced.len() < MAX_ANNOUNCED {
+            table.announced.insert(ip)
+        } else {
+            !table.announced.contains(&ip)
+        }
     }
 
     /// Count a packet to a client. A client that is not in the table (never
     /// heard, or forgotten) is not added by traffic toward it.
     pub fn record_down(&self, ip: Ipv4Addr, bytes: usize) {
-        if let Some(entry) = self.lock().get_mut(&ip) {
+        if let Some(entry) = self.lock().clients.get_mut(&ip) {
             entry.stats.down_packets += 1;
             entry.stats.down_bytes += bytes as u64;
         }
     }
 
     pub fn note_flow(&self, ip: Ipv4Addr) {
-        if let Some(entry) = self.lock().get_mut(&ip) {
+        if let Some(entry) = self.lock().clients.get_mut(&ip) {
             entry.stats.flows += 1;
         }
     }
 
     pub fn snapshot(&self) -> Vec<(Ipv4Addr, ClientStats)> {
         self.lock()
+            .clients
             .iter()
             .map(|(ip, entry)| (*ip, entry.stats))
             .collect()
@@ -246,6 +266,7 @@ impl ClientTable {
     /// The clients with how long ago each last sent a packet, as of `now`.
     pub fn snapshot_at(&self, now: Instant) -> Vec<(Ipv4Addr, ClientStats, Duration)> {
         self.lock()
+            .clients
             .iter()
             .map(|(ip, e)| (*ip, e.stats, now.saturating_duration_since(e.last_heard)))
             .collect()
@@ -254,7 +275,7 @@ impl ClientTable {
     /// Forget the clients that sent nothing for `forget_after`; returns how
     /// many went.
     pub fn prune(&self, now: Instant, forget_after: Duration) -> usize {
-        let mut clients = self.lock();
+        let clients = &mut self.lock().clients;
         let before = clients.len();
         clients.retain(|_, e| now.saturating_duration_since(e.last_heard) < forget_after);
         before - clients.len()
@@ -262,7 +283,7 @@ impl ClientTable {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().clients.len()
     }
 }
 
@@ -364,8 +385,9 @@ mod tests {
         table.record_down(A, 1400);
         table.note_flow(A);
         assert_eq!(table.len(), 0);
-        // Its next packet makes it new again, with fresh counters.
-        assert!(table.record_up_at(A, 5, later));
+        // Its next packet starts fresh counters, but is not announced as a
+        // first packet again.
+        assert!(!table.record_up_at(A, 5, later));
         assert_eq!(table.snapshot()[0].1.up_bytes, 5);
     }
 

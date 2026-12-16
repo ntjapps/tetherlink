@@ -31,7 +31,13 @@ fn git(args: &[&str]) -> Option<String> {
 /// `GITHUB_SHA` (set by GitHub Actions), else "unknown".
 fn git_hash() -> String {
     if let Some(hash) = git(&["rev-parse", "--short=7", "HEAD"]) {
-        let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+        let dirty = git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
+        .is_some();
         return if dirty { format!("{hash}-dirty") } else { hash };
     }
     match std::env::var("GITHUB_SHA") {
@@ -40,20 +46,29 @@ fn git_hash() -> String {
     }
 }
 
-/// Rebuild when the checked-out commit changes (not on every build).
-fn watch_git_head() {
-    let Some(dir) = git(&["rev-parse", "--git-dir"]) else {
+/// Ask `rerun-if-changed` for `git`'s own path of `name` (`HEAD`, a ref, the
+/// reflog ...), which is right in worktrees too, but only if it exists: cargo
+/// re-runs the script on every build for a path that is missing.
+fn watch_git_path(name: &str) {
+    let Some(path) = git(&["rev-parse", "--git-path", name]) else {
         return;
     };
-    let dir = Path::new(&dir);
-    println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
-    println!("cargo:rerun-if-changed={}", dir.join("index").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        dir.join("packed-refs").display()
-    );
+    if Path::new(&path).exists() {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+/// Rebuild when the checked-out commit changes (not on every build). Besides
+/// `HEAD` and the branch's ref, the reflog is watched: a commit on a branch
+/// that exists only in `packed-refs` creates a loose ref file that was not
+/// there to watch, but always adds a reflog line.
+fn watch_git_head() {
+    watch_git_path("HEAD");
+    watch_git_path("index");
+    watch_git_path("packed-refs");
+    watch_git_path("logs/HEAD");
     if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        println!("cargo:rerun-if-changed={}", dir.join(reference).display());
+        watch_git_path(&reference);
     }
 }
 

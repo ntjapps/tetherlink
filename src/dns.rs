@@ -5,26 +5,18 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 use tokio::{net::TcpStream, time::timeout};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::{
     egress::{self, Egress},
     upstream::{Failure, Upstream},
 };
 
-/// How long the list of servers is reused before it is read from the system again.
-const REFRESH_AFTER: Duration = Duration::from_secs(30);
-/// After a failure to reach any server the list is read again, but not more
-/// often than this.
-const FORCED_REFRESH_AFTER: Duration = Duration::from_secs(3);
 /// How long one server gets to answer a UDP query before the next is tried.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,50 +27,35 @@ const REPLY_BUFFER: usize = 65_535;
 const MAX_SERVERS: usize = 6;
 const HEADER_LEN: usize = 12;
 
-type ServerSource = Box<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
-
-/// The list of servers as last read, and what it was read for.
-struct Cached {
-    read_at: Instant,
-    /// The upstream's generation at the time: a change of network means the
-    /// list is read again at once.
-    generation: u64,
-    servers: Arc<[IpAddr]>,
-}
-
-/// Forwards DNS queries to the PC's own DNS servers.
+/// Forwards DNS queries to the PC's own DNS servers. The list of servers and
+/// the way out are the upstream's, which keeps both current (a change of
+/// network is picked up there, off the query path).
 pub struct Dns {
-    source: ServerSource,
-    cache: Mutex<Option<Cached>>,
-    /// Set when no server could be reached: read the list again soon.
-    stale: AtomicBool,
     port: u16,
     upstream: Arc<Upstream>,
 }
 
 impl Dns {
-    /// `source` reads the current list of servers; it is called again every
-    /// 30 seconds or so, when the upstream changes and when no server answers,
-    /// so a change of network is picked up.
-    pub fn new(source: impl Fn() -> Vec<IpAddr> + Send + Sync + 'static) -> Self {
+    pub fn new(upstream: Arc<Upstream>) -> Self {
         Self {
-            source: Box::new(source),
-            cache: Mutex::new(None),
-            stale: AtomicBool::new(false),
             port: DNS_PORT,
-            upstream: Upstream::fixed(None),
+            upstream,
         }
-    }
-
-    /// Ask the servers through `upstream` (see `upstream` and `egress`).
-    pub fn with_upstream(mut self, upstream: Arc<Upstream>) -> Self {
-        self.upstream = upstream;
-        self
     }
 
     #[cfg(test)]
     pub fn for_test(servers: Vec<IpAddr>, port: u16) -> Self {
-        Self::new(move || servers.clone()).with_port(port)
+        let lookup = crate::upstream::Lookup::Automatic(None);
+        let upstream = Upstream::new(
+            None,
+            crate::upstream::Resolved {
+                dns: Some(servers),
+                ..crate::upstream::Resolved::of(lookup)
+            },
+            crate::upstream::OwnAddrs::default(),
+            Box::new(|| None),
+        );
+        Self::new(upstream).with_port(port)
     }
 
     #[cfg(test)]
@@ -87,34 +64,10 @@ impl Dns {
         self
     }
 
-    /// The servers to ask, in order of preference. An empty read of the system
-    /// configuration keeps the previous list.
+    /// The servers to ask, in order of preference (the last list read, which
+    /// is never empty again once it had servers).
     pub fn servers(&self) -> Arc<[IpAddr]> {
-        let generation = self.upstream.generation();
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.as_ref() {
-            let age = cached.read_at.elapsed();
-            let forced = self.stale.load(Ordering::Relaxed) && age >= FORCED_REFRESH_AFTER;
-            if age < REFRESH_AFTER && cached.generation == generation && !forced {
-                return cached.servers.clone();
-            }
-        }
-        self.stale.store(false, Ordering::Relaxed);
-        let fresh: Arc<[IpAddr]> = (self.source)().into();
-        let servers = match cache.as_ref() {
-            Some(old) if fresh.is_empty() => old.servers.clone(),
-            Some(old) if old.servers != fresh => {
-                info!(servers = %list(&fresh), "DNS servers changed");
-                fresh
-            }
-            _ => fresh,
-        };
-        *cache = Some(Cached {
-            read_at: Instant::now(),
-            generation,
-            servers: servers.clone(),
-        });
-        servers
+        self.upstream.dns_servers()
     }
 
     /// Forward one UDP query and return the first reply. A reply that does not
@@ -181,20 +134,12 @@ impl Dns {
         Err(last)
     }
 
-    /// No server could be used: count it, and read the list (and, through the
-    /// upstream, the route) again soon.
+    /// No server could be used: count it, and have the upstream read the
+    /// system (route and server list) again soon.
     fn failed(&self, error: &io::Error) {
-        self.stale.store(true, Ordering::Relaxed);
         self.upstream.note_failure(Failure::Dns, error);
+        self.upstream.request_refresh();
     }
-}
-
-fn list(servers: &[IpAddr]) -> String {
-    servers
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Send `query` to `server` and wait for a reply with the same message id.
@@ -444,7 +389,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use tokio::net::UdpSocket;
 
@@ -524,124 +469,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn server_list_is_cached_and_an_empty_read_keeps_the_old_list() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counter = reads.clone();
-        let dns = Dns::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            vec![v4(192, 0, 2, 53)]
-        });
-        assert_eq!(&*dns.servers(), &[v4(192, 0, 2, 53)]);
-        assert_eq!(&*dns.servers(), &[v4(192, 0, 2, 53)]);
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-
-        // Force a refresh that finds nothing.
-        let empty = Dns::new(Vec::new);
-        *empty.cache.lock().unwrap() = Some(Cached {
-            read_at: Instant::now() - REFRESH_AFTER - Duration::from_secs(1),
-            generation: 0,
-            servers: vec![v4(2, 2, 2, 2)].into(),
-        });
-        assert_eq!(&*empty.servers(), &[v4(2, 2, 2, 2)]);
-    }
-
-    fn counting(reads: &Arc<AtomicUsize>) -> Dns {
-        let counter = reads.clone();
-        Dns::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            vec![v4(192, 0, 2, 53)]
-        })
-    }
-
-    fn connected(last: u8) -> crate::upstream::Resolved {
-        crate::upstream::Resolved {
-            lookup: crate::upstream::Lookup::Connected(Egress {
-                if_index: 3,
-                addr: Ipv4Addr::new(192, 168, 1, last),
-            }),
-            own: None,
-        }
-    }
-
-    fn upstream(resolved: crate::upstream::Resolved) -> Arc<Upstream> {
+    fn upstream_of(lookup: crate::upstream::Lookup) -> Arc<Upstream> {
         Upstream::new(
             Some("Home".into()),
-            resolved,
+            crate::upstream::Resolved {
+                dns: Some(vec![v4(127, 0, 0, 1)]),
+                ..crate::upstream::Resolved::of(lookup)
+            },
             crate::upstream::OwnAddrs::default(),
             Box::new(|| None),
         )
     }
 
-    #[test]
-    fn servers_are_read_again_when_the_upstream_changes() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let up = upstream(connected(5));
-        let dns = counting(&reads).with_upstream(up.clone());
-        dns.servers();
-        dns.servers();
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        up.apply(connected(6));
-        dns.servers();
-        dns.servers();
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "the new network is read at once"
-        );
-    }
-
     #[tokio::test]
-    async fn no_answer_from_any_server_is_counted_and_the_list_is_read_again_soon() {
+    async fn no_answer_from_any_server_is_counted() {
         // A UDP port nobody listens on: the loopback answers with a refusal.
         let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = silent.local_addr().unwrap().port();
         drop(silent);
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counter = reads.clone();
-        let up = upstream(crate::upstream::Resolved {
-            lookup: crate::upstream::Lookup::Automatic(None),
-            own: None,
-        });
-        let dns = Dns::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            vec![v4(127, 0, 0, 1)]
-        })
-        .with_port(port)
-        .with_upstream(up.clone());
+        let up = upstream_of(crate::upstream::Lookup::Automatic(None));
+        let dns = Dns::new(up.clone()).with_port(port);
         assert!(dns
             .forward_udp(&query(&["a", "b"], 1), 1472)
             .await
             .is_none());
         assert_eq!(up.failures.dns.get(), 1);
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        // Too soon after the last read: the cached list is used.
-        dns.servers();
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        // Later, the failure makes the next use read the list again.
-        dns.cache.lock().unwrap().as_mut().unwrap().read_at =
-            Instant::now() - FORCED_REFRESH_AFTER - Duration::from_secs(1);
-        dns.servers();
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-        // Without a failure in between, a list that age is still fresh.
-        dns.cache.lock().unwrap().as_mut().unwrap().read_at =
-            Instant::now() - FORCED_REFRESH_AFTER - Duration::from_secs(1);
-        dns.servers();
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(dns.connect_tcp().await.is_err());
+        assert_eq!(up.failures.dns.get(), 2);
     }
 
     #[tokio::test]
     async fn a_disconnected_shared_connection_fails_dns_fast_and_is_counted() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let up = upstream(crate::upstream::Resolved {
-            lookup: crate::upstream::Lookup::Unavailable("down".into()),
-            own: None,
-        });
-        let dns = counting(&reads).with_upstream(up.clone());
+        let up = upstream_of(crate::upstream::Lookup::Unavailable("down".into()));
+        let dns = Dns::new(up.clone());
         assert!(dns.forward_udp(&query(&["a"], 2), 1472).await.is_none());
         assert!(dns.connect_tcp().await.is_err());
         assert_eq!(up.failures.unavailable.get(), 2);
-        assert_eq!(reads.load(Ordering::SeqCst), 0, "no server was asked");
+    }
+
+    #[test]
+    fn servers_come_from_the_upstreams_cached_list() {
+        let up = upstream_of(crate::upstream::Lookup::Automatic(None));
+        let dns = Dns::new(up.clone());
+        assert_eq!(&*dns.servers(), &[v4(127, 0, 0, 1)]);
+        up.apply(crate::upstream::Resolved {
+            dns: Some(vec![v4(9, 9, 9, 9)]),
+            ..crate::upstream::Resolved::of(crate::upstream::Lookup::Automatic(None))
+        });
+        assert_eq!(&*dns.servers(), &[v4(9, 9, 9, 9)]);
     }
 
     fn query(name: &[&str], id: u16) -> Vec<u8> {
@@ -719,7 +594,7 @@ mod tests {
     #[tokio::test]
     async fn forwards_the_raw_query_and_returns_the_raw_reply() {
         let port = udp_server(|q| Some(answer(q, 3))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let q = query(&["example", "org"], 77);
         let reply = dns.forward_udp(&q, 1472).await.unwrap();
         assert_eq!(reply, answer(&q, 3));
@@ -728,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_reply_becomes_a_truncated_answer() {
         let port = udp_server(|q| Some(answer(q, 1600))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let q = query(&["big", "test"], 5);
         let reply = dns.forward_udp(&q, 1472).await.unwrap();
         assert_eq!(reply[2] & 0x02, 0x02);
@@ -740,7 +615,7 @@ mod tests {
         // The same port is used for every server address, so the first server
         // is a loopback address nothing answers on and the second one works.
         let port = udp_server(|q| Some(answer(q, 0))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 2), v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 2), v4(127, 0, 0, 1)], port);
         let q = query(&["a", "b"], 9);
         let started = Instant::now();
         let reply = dns.forward_udp(&q, 1472).await;
@@ -750,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_servers_or_garbage_gives_no_answer() {
-        let dns = Dns::new(Vec::new);
+        let dns = Dns::for_test(Vec::new(), DNS_PORT);
         assert!(dns.forward_udp(&query(&["a"], 1), 1472).await.is_none());
         assert!(dns.forward_udp(&[1, 2, 3], 1472).await.is_none());
         assert!(dns.connect_tcp().await.is_err());
@@ -762,7 +637,7 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let (stream, accepted) = tokio::join!(dns.connect_tcp(), listener.accept());
         assert!(stream.is_ok());
         assert!(accepted.is_ok());

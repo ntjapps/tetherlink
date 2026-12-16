@@ -8,11 +8,7 @@ use clap::{Parser, Subcommand};
 use tetherlink::{clients, config, start};
 
 #[derive(Parser)]
-#[command(
-    name = "tetherlink",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TETHERLINK_GIT_HASH"), ")"),
-    about
-)]
+#[command(name = "tetherlink", version = version_text(), about)]
 struct Cli {
     /// Path to the config file [default: tetherlink.toml next to the executable]
     #[arg(short, long, global = true)]
@@ -38,6 +34,13 @@ enum Command {
     Probe,
     /// Validate the config file and print it
     CheckConfig,
+}
+
+/// `--version` shows what the GUI footer shows (`v0.4.1 (abc1234)`, or just
+/// `v0.4.1` when the commit is not known).
+fn version_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(tetherlink::version::display)
 }
 
 /// The config file: `--config`, else `tetherlink.toml` next to the executable

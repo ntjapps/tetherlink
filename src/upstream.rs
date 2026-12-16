@@ -20,9 +20,9 @@
 //! turned into a health value the GUI shows.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt, io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
@@ -33,7 +33,7 @@ use std::{
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::Notify,
-    time::{interval_at, MissedTickBehavior},
+    time::{interval_at, timeout, MissedTickBehavior},
 };
 use tracing::{debug, info, warn};
 
@@ -55,6 +55,14 @@ const WARN_INTERVAL: Duration = Duration::from_secs(30);
 const FAILING_AFTER: u32 = 3;
 /// A failing upstream is reported as such for this long after the last failure.
 const FAILING_WINDOW: Duration = Duration::from_secs(60);
+/// Reading the system may take this long before the watcher gives up on it
+/// (a hung call must not stall the refreshes for good).
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Connect timeouts count against the upstream only when this many different
+/// destinations timed out within `TIMEOUT_WINDOW` with no connect succeeding
+/// in between: one blackholed host is not a dead route.
+const TIMEOUT_HOSTS: usize = 3;
+const TIMEOUT_WINDOW: Duration = Duration::from_secs(30);
 
 /// What the system says the upstream is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +83,20 @@ pub struct Resolved {
     /// Addresses of this PC's interfaces other than the hotspot's, when they
     /// could be read.
     pub own: Option<HashSet<Ipv4Addr>>,
+    /// The DNS servers to forward clients' queries to, when they could be
+    /// read; an empty list keeps the previous one.
+    pub dns: Option<Vec<IpAddr>>,
+}
+
+impl Resolved {
+    /// A reading of the route alone.
+    pub fn of(lookup: Lookup) -> Self {
+        Self {
+            lookup,
+            own: None,
+            dns: None,
+        }
+    }
 }
 
 /// Reads the system. `None` when it could not be read: nothing changes then.
@@ -104,6 +126,10 @@ pub enum Failure {
     UdpOpen,
     /// Connecting to a destination for a client.
     TcpConnect,
+    /// Sending a client's datagram from its UDP socket.
+    UdpSend,
+    /// Sending a client's ping.
+    Ping,
 }
 
 impl Failure {
@@ -112,6 +138,8 @@ impl Failure {
             Failure::Dns => "forwarding a DNS query",
             Failure::UdpOpen => "opening a UDP socket",
             Failure::TcpConnect => "connecting to a destination",
+            Failure::UdpSend => "sending a UDP datagram",
+            Failure::Ping => "sending a ping",
         }
     }
 }
@@ -155,6 +183,13 @@ impl OwnAddrs {
     }
 }
 
+/// What a socket was set up with, to tell later whether it is out of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    generation: u64,
+    egress: Option<Egress>,
+}
+
 #[derive(Debug, Default)]
 struct WarnState {
     last: Option<Instant>,
@@ -171,7 +206,11 @@ pub struct Upstream {
     /// Bumped whenever the lookup changes, so readers of derived data (the DNS
     /// servers) know to read it again.
     generation: AtomicU64,
-    wake: Notify,
+    dns: RwLock<Arc<[IpAddr]>>,
+    wake: Arc<Notify>,
+    refresh_timeout: Duration,
+    timeouts: Mutex<VecDeque<(Instant, IpAddr)>>,
+    timeouts_pending: AtomicBool,
     last_forced: Mutex<Option<Instant>>,
     refreshing: AtomicBool,
     consecutive_faults: AtomicU32,
@@ -189,27 +228,42 @@ impl Upstream {
         own: OwnAddrs,
         resolver: Resolver,
     ) -> Arc<Self> {
+        Arc::new(Self::build(name, initial, own, resolver, REFRESH_TIMEOUT))
+    }
+
+    fn build(
+        name: Option<String>,
+        initial: Resolved,
+        own: OwnAddrs,
+        resolver: Resolver,
+        refresh_timeout: Duration,
+    ) -> Self {
         if let Some(addrs) = initial.own {
             own.replace(addrs);
         }
-        Arc::new(Self {
+        Self {
             name,
             resolver,
             lookup: RwLock::new(initial.lookup),
             own,
             generation: AtomicU64::new(0),
-            wake: Notify::new(),
+            dns: RwLock::new(initial.dns.unwrap_or_default().into()),
+            wake: Arc::new(Notify::new()),
+            refresh_timeout,
+            timeouts: Mutex::new(VecDeque::new()),
+            timeouts_pending: AtomicBool::new(false),
             last_forced: Mutex::new(None),
             refreshing: AtomicBool::new(false),
             consecutive_faults: AtomicU32::new(0),
             last_fault: Mutex::new(None),
             warnings: Mutex::new(HashMap::new()),
             failures: Arc::new(Failures::default()),
-        })
+        }
     }
 
-    /// An upstream that never changes (tests, and anything with no system to
-    /// read): `egress` or automatic routing.
+    /// An upstream that never changes (for tests): `egress` or automatic
+    /// routing.
+    #[cfg(test)]
     pub fn fixed(egress: Option<Egress>) -> Arc<Self> {
         let lookup = match egress {
             Some(egress) => Lookup::Connected(egress),
@@ -218,10 +272,17 @@ impl Upstream {
         let name = egress.map(|e| format!("if {}", e.if_index));
         Self::new(
             name,
-            Resolved { lookup, own: None },
+            Resolved::of(lookup),
             OwnAddrs::default(),
             Box::new(|| None),
         )
+    }
+
+    /// The DNS servers to forward clients' queries to, as the last reading of
+    /// the system found them. Only reads a cached list, so it is cheap and
+    /// never blocks.
+    pub fn dns_servers(&self) -> Arc<[IpAddr]> {
+        self.dns.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn own_addrs(&self) -> OwnAddrs {
@@ -240,11 +301,23 @@ impl Upstream {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// The interface of the chosen connection, for picking its DNS servers.
-    pub fn preferred_interface(&self) -> Option<u32> {
-        match self.current() {
-            Lookup::Connected(egress) => Some(egress.if_index),
-            _ => None,
+    /// What a socket opened now is set up with (see `is_stale`).
+    fn binding(&self, egress: Option<Egress>) -> Binding {
+        Binding {
+            generation: self.generation(),
+            egress,
+        }
+    }
+
+    /// Whether the upstream moved since `binding` was taken in a way that
+    /// matters to a socket opened with it: another egress, or none usable.
+    pub fn is_stale(&self, binding: &Binding) -> bool {
+        if self.generation() == binding.generation {
+            return false;
+        }
+        match self.egress() {
+            Ok(now) => now != binding.egress,
+            Err(_) => true,
         }
     }
 
@@ -282,16 +355,21 @@ impl Upstream {
         };
         match &result {
             Ok(_) => self.note_ok(),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                self.note_connect_timeout_at(Instant::now(), dst.ip());
+            }
             Err(e) => self.note_failure(Failure::TcpConnect, e),
         }
         result
     }
 
-    /// An unconnected UDP socket through the upstream, for a client.
-    pub fn bind_udp(&self) -> io::Result<UdpSocket> {
-        let result = self
-            .egress()
-            .and_then(|egress| egress::bind_udp(egress, false));
+    /// An unconnected UDP socket through the upstream, for a client, with
+    /// what it was set up with.
+    pub fn bind_udp(&self) -> io::Result<(UdpSocket, Binding)> {
+        let result = self.egress().and_then(|egress| {
+            let socket = egress::bind_udp(egress, false)?;
+            Ok((socket, self.binding(egress)))
+        });
         match &result {
             Ok(_) => self.note_ok(),
             Err(e) => self.note_failure(Failure::UdpOpen, e),
@@ -299,11 +377,57 @@ impl Upstream {
         result
     }
 
+    /// A client's datagram could not be sent. True when the socket should be
+    /// given up (the route may be gone): the next datagram opens a new one.
+    pub fn udp_send_failed(&self, error: &io::Error) -> bool {
+        self.note_failure(Failure::UdpSend, error);
+        needs_refresh(error)
+    }
+
+    /// Ask for the system to be read now (rate limited), without blaming
+    /// anything in particular.
+    pub fn request_refresh(&self) {
+        self.request_refresh_at(Instant::now());
+    }
+
     /// Something worked through the upstream.
     pub fn note_ok(&self) {
         // Not stored when already zero: the hot path touches no shared line.
         if self.consecutive_faults.load(Ordering::Relaxed) != 0 {
             self.consecutive_faults.store(0, Ordering::Relaxed);
+        }
+        if self.timeouts_pending.load(Ordering::Relaxed) {
+            self.timeouts_pending.store(false, Ordering::Relaxed);
+            self.timeouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    /// A connect to `host` hung until its timeout. Counted always; held
+    /// against the upstream only once several different hosts did the same
+    /// with no success in between (a socket pinned to a dead interface goes
+    /// silent rather than failing).
+    fn note_connect_timeout_at(&self, now: Instant, host: IpAddr) {
+        self.failures.connect_timeout.bump();
+        let distinct = {
+            let mut seen = self.timeouts.lock().unwrap_or_else(|e| e.into_inner());
+            while seen
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= TIMEOUT_WINDOW)
+            {
+                seen.pop_front();
+            }
+            if seen.len() >= 32 {
+                seen.pop_front();
+            }
+            seen.push_back((now, host));
+            self.timeouts_pending.store(true, Ordering::Relaxed);
+            seen.iter().map(|(_, ip)| *ip).collect::<HashSet<_>>().len()
+        };
+        if distinct >= TIMEOUT_HOSTS {
+            self.hold_against_upstream(now, Failure::TcpConnect, &io::ErrorKind::TimedOut.into());
         }
     }
 
@@ -320,7 +444,9 @@ impl Upstream {
             Failure::Dns => self.failures.dns.bump(),
             Failure::UdpOpen if !waiting => self.failures.udp_open.bump(),
             Failure::TcpConnect if error.kind() == io::ErrorKind::TimedOut => {
+                // One hung connect says little; see `note_connect_timeout_at`.
                 self.failures.connect_timeout.bump();
+                return;
             }
             _ => {}
         }
@@ -334,6 +460,12 @@ impl Upstream {
             // The destination refused or reset: not the upstream's doing.
             return;
         }
+        self.hold_against_upstream(now, kind, error);
+    }
+
+    /// Remember a failure for the health, warn about it (rate limited) and, if
+    /// the error says the route may be gone, ask for a refresh.
+    fn hold_against_upstream(&self, now: Instant, kind: Failure, error: &io::Error) {
         self.consecutive_faults.fetch_add(1, Ordering::Relaxed);
         *self.last_fault.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((now, format!("{}: {error}", kind.what())));
@@ -415,6 +547,20 @@ impl Upstream {
                 self.generation.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if let Some(servers) = resolved.dns.filter(|servers| !servers.is_empty()) {
+            let mut dns = self.dns.write().unwrap_or_else(|e| e.into_inner());
+            if dns[..] != servers[..] {
+                info!(
+                    "DNS servers changed: {}",
+                    servers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                *dns = servers.into();
+            }
+        }
         let new = resolved.lookup;
         let mut state = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *state, new.clone());
@@ -437,12 +583,20 @@ impl Upstream {
             return;
         }
         let this = self.clone();
-        let read = tokio::task::spawn_blocking(move || (this.resolver)()).await;
+        let read = timeout(
+            self.refresh_timeout,
+            tokio::task::spawn_blocking(move || (this.resolver)()),
+        )
+        .await;
         self.refreshing.store(false, Ordering::Release);
         match read {
-            Ok(Some(resolved)) => self.log_change(self.apply(resolved)),
-            Ok(None) => debug!("the upstream could not be read from the system"),
-            Err(e) => warn!("reading the upstream failed: {e}"),
+            Ok(Ok(Some(resolved))) => self.log_change(self.apply(resolved)),
+            Ok(Ok(None)) => debug!("the upstream could not be read from the system"),
+            Ok(Err(e)) => warn!("reading the upstream failed: {e}"),
+            Err(_) => warn!(
+                "reading the network configuration took longer than {:?}; trying again later",
+                self.refresh_timeout
+            ),
         }
     }
 
@@ -476,6 +630,8 @@ impl Upstream {
             REFRESH_INTERVAL,
         );
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // A new or changed address of this PC wakes the watcher at once.
+        let _addresses = address_watch::Subscription::new(self.wake.clone());
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -548,6 +704,91 @@ pub fn is_upstream_fault(error: &io::Error) -> bool {
         )
 }
 
+/// Wakes the watcher when an IPv4 address of this PC is added, removed or
+/// changes state (a new lease, an address finishing duplicate detection), so
+/// it is picked up without waiting for the next periodic read.
+#[cfg(windows)]
+mod address_watch {
+    use std::{ffi::c_void, sync::Arc};
+
+    use tokio::sync::Notify;
+    use tracing::debug;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE,
+            MIB_UNICASTIPADDRESS_ROW,
+        },
+        Networking::WinSock::AF_INET,
+    };
+
+    pub struct Subscription(HANDLE);
+
+    // SAFETY: the handle is only used to cancel the registration.
+    unsafe impl Send for Subscription {}
+
+    unsafe extern "system" fn on_change(
+        context: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: `context` is the `Notify` the registration was made with,
+        // kept alive for the life of the process (see `new`). Runs on a system
+        // thread: it only stores a wake-up permit.
+        let notify = unsafe { &*context.cast::<Notify>() };
+        notify.notify_one();
+    }
+
+    impl Subscription {
+        /// None when the registration fails: the periodic read still runs.
+        pub fn new(wake: Arc<Notify>) -> Option<Self> {
+            // One `Notify` is leaked per registration (a few bytes per
+            // session): a callback may still be running when the registration
+            // is cancelled, and it must never see freed memory.
+            let context = Arc::into_raw(wake).cast::<c_void>();
+            let mut handle = HANDLE::default();
+            // SAFETY: the callback and context stay valid as described above;
+            // `handle` is a valid out parameter.
+            let rc = unsafe {
+                NotifyUnicastIpAddressChange(
+                    AF_INET,
+                    Some(on_change),
+                    Some(context),
+                    false,
+                    &mut handle,
+                )
+            };
+            if rc.0 != 0 {
+                debug!("address change notifications unavailable (error {})", rc.0);
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+
+    impl Drop for Subscription {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from `NotifyUnicastIpAddressChange`.
+            let _ = unsafe { CancelMibChangeNotify2(self.0) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod address_watch {
+    use std::sync::Arc;
+
+    use tokio::sync::Notify;
+
+    pub struct Subscription;
+
+    impl Subscription {
+        pub fn new(_wake: Arc<Notify>) -> Option<Self> {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use io::ErrorKind;
@@ -562,7 +803,7 @@ mod tests {
     }
 
     fn resolved(lookup: Lookup) -> Resolved {
-        Resolved { lookup, own: None }
+        Resolved::of(lookup)
     }
 
     fn shared(initial: Lookup) -> Arc<Upstream> {
@@ -592,7 +833,6 @@ mod tests {
             }
         );
         assert_eq!(up.egress().unwrap(), Some(egress(9, 61)));
-        assert_eq!(up.preferred_interface(), Some(9));
         assert_ne!(up.generation(), before);
         // The same reading again changes nothing.
         let now = up.generation();
@@ -618,7 +858,6 @@ mod tests {
         let e = up.egress().unwrap_err();
         assert_eq!(e.kind(), ErrorKind::NotConnected);
         assert!(e.to_string().contains("Home Wi-Fi"), "{e}");
-        assert_eq!(up.preferred_interface(), None);
         match up.health() {
             UpstreamHealth::NotConnected(text) => assert!(text.contains("Home Wi-Fi"), "{text}"),
             other => panic!("{other:?}"),
@@ -643,7 +882,6 @@ mod tests {
         let change = up.apply(resolved(Lookup::Automatic(Some(egress(4, 8)))));
         assert!(matches!(change, Change::Moved { .. }));
         assert_eq!(up.egress().unwrap(), None);
-        assert_eq!(up.preferred_interface(), None);
         assert_eq!(up.describe(), "automatic, 192.168.1.8, if 4");
     }
 
@@ -668,8 +906,8 @@ mod tests {
         assert!(!own.contains(&new));
         let before = up.generation();
         let change = up.apply(Resolved {
-            lookup: Lookup::Automatic(None),
             own: Some(HashSet::from([new])),
+            ..Resolved::of(Lookup::Automatic(None))
         });
         assert_eq!(change, Change::Unchanged);
         assert!(own.contains(&new));
@@ -817,6 +1055,137 @@ mod tests {
         assert_eq!(up.health_at(t0), UpstreamHealth::Healthy);
     }
 
+    #[test]
+    fn timeouts_to_one_host_are_counted_but_a_dead_route_needs_several() {
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        let t0 = Instant::now();
+        let host = |n: u8| IpAddr::V4(Ipv4Addr::new(203, 0, 113, n));
+        // One blackholed host timing out again and again is not the upstream.
+        for _ in 0..10 {
+            up.note_connect_timeout_at(t0, host(1));
+        }
+        assert_eq!(up.failures.connect_timeout.get(), 10);
+        assert_eq!(up.health_at(t0), UpstreamHealth::Healthy);
+        // A success clears what was seen.
+        up.note_ok();
+        // Different hosts, none connecting: the route is suspect, and the
+        // watcher is woken to read it again.
+        for n in 1..=2 {
+            up.note_connect_timeout_at(t0, host(n));
+        }
+        assert_eq!(up.health_at(t0), UpstreamHealth::Healthy);
+        for n in 3..=5 {
+            up.note_connect_timeout_at(t0, host(n));
+        }
+        assert!(matches!(up.health_at(t0), UpstreamHealth::Failing(_)));
+        assert_eq!(up.failures.connect_timeout.get(), 15);
+        // Old timeouts are forgotten.
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        for n in 1..=2 {
+            up.note_connect_timeout_at(t0, host(n));
+        }
+        for n in 3..=7 {
+            up.note_connect_timeout_at(t0 + TIMEOUT_WINDOW, host(n));
+        }
+        assert!(matches!(
+            up.health_at(t0 + TIMEOUT_WINDOW),
+            UpstreamHealth::Failing(_)
+        ));
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        up.note_connect_timeout_at(t0, host(1));
+        up.note_connect_timeout_at(t0, host(2));
+        up.note_connect_timeout_at(t0 + TIMEOUT_WINDOW, host(3));
+        assert_eq!(up.health_at(t0 + TIMEOUT_WINDOW), UpstreamHealth::Healthy);
+    }
+
+    #[test]
+    fn a_socket_is_stale_once_the_egress_it_was_bound_with_is_gone() {
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        let bound = up.binding(Some(egress(7, 50)));
+        assert!(!up.is_stale(&bound));
+        // A change elsewhere (own addresses) is not a reason to close it.
+        up.apply(Resolved {
+            own: Some(HashSet::from([Ipv4Addr::new(10, 0, 0, 1)])),
+            ..Resolved::of(Lookup::Connected(egress(7, 50)))
+        });
+        assert!(!up.is_stale(&bound));
+        // Same address again after a reconnect: still fine to use.
+        up.apply(resolved(Lookup::Unavailable("down".into())));
+        assert!(up.is_stale(&bound), "no usable connection");
+        up.apply(resolved(Lookup::Connected(egress(7, 50))));
+        assert!(!up.is_stale(&bound));
+        // Another address or interface: the socket is out of date.
+        up.apply(resolved(Lookup::Connected(egress(7, 51))));
+        assert!(up.is_stale(&bound));
+        assert!(!up.is_stale(&up.binding(Some(egress(7, 51)))));
+    }
+
+    #[test]
+    fn a_failed_udp_send_gives_up_the_socket_only_when_the_route_may_be_gone() {
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        assert!(up.udp_send_failed(&err(ErrorKind::AddrNotAvailable)));
+        assert!(up.udp_send_failed(&err(ErrorKind::NetworkUnreachable)));
+        assert!(up.udp_send_failed(&err(ErrorKind::HostUnreachable)));
+        // ICMP feedback from one destination: the socket is fine.
+        assert!(!up.udp_send_failed(&err(ErrorKind::ConnectionRefused)));
+        assert!(!up.udp_send_failed(&err(ErrorKind::WouldBlock)));
+        // The failures reach the health (UDP-only traffic shows up too).
+        assert!(matches!(up.health(), UpstreamHealth::Failing(_)));
+    }
+
+    #[test]
+    fn dns_servers_follow_the_readings_and_an_empty_one_keeps_the_list() {
+        let up = shared(Lookup::Connected(egress(7, 50)));
+        assert!(up.dns_servers().is_empty());
+        let dns = |servers: Vec<IpAddr>| Resolved {
+            dns: Some(servers),
+            ..Resolved::of(Lookup::Connected(egress(7, 50)))
+        };
+        let a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+        up.apply(dns(vec![a]));
+        assert_eq!(&*up.dns_servers(), &[a]);
+        up.apply(dns(Vec::new()));
+        assert_eq!(&*up.dns_servers(), &[a], "nothing read: the list stays");
+        up.apply(resolved(Lookup::Connected(egress(7, 50))));
+        assert_eq!(
+            &*up.dns_servers(),
+            &[a],
+            "no reading of DNS: the list stays"
+        );
+        up.apply(dns(vec![b, a]));
+        assert_eq!(&*up.dns_servers(), &[b, a]);
+    }
+
+    #[tokio::test]
+    async fn a_hung_reading_does_not_stall_the_refreshes() {
+        let slow = Arc::new(AtomicBool::new(true));
+        let flag = slow.clone();
+        let up = Arc::new(Upstream::build(
+            Some("Home Wi-Fi".into()),
+            resolved(Lookup::Connected(egress(7, 50))),
+            OwnAddrs::default(),
+            Box::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                Some(resolved(Lookup::Connected(egress(8, 51))))
+            }),
+            Duration::from_millis(50),
+        ));
+        let started = Instant::now();
+        up.refresh().await;
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "gave up waiting"
+        );
+        assert_eq!(up.egress().unwrap(), Some(egress(7, 50)), "nothing applied");
+        // The next refresh is not blocked by the one that hung.
+        slow.store(false, Ordering::SeqCst);
+        up.refresh().await;
+        assert_eq!(up.egress().unwrap(), Some(egress(8, 51)));
+    }
+
     #[tokio::test]
     async fn refresh_reads_the_system_and_applies_it() {
         let reading = Arc::new(Mutex::new(Some(resolved(Lookup::Connected(egress(7, 50))))));
@@ -857,7 +1226,7 @@ mod tests {
             addr: Ipv4Addr::LOCALHOST,
         };
         up.apply(resolved(Lookup::Connected(now)));
-        let socket = up.bind_udp().unwrap();
+        let (socket, _) = up.bind_udp().unwrap();
         assert_eq!(socket.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
     }
 }

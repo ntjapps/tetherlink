@@ -261,8 +261,8 @@ ask it to verify again.
 If devices lose the internet after the PC's own connection changed (Wi-Fi
 reconnect, roaming, wake from sleep, a new network), nothing needs doing:
 the upstream connection, the DNS servers and the PC's own addresses are read
-again every 10 seconds and when a connection fails, and the log says what it
-found. In the `relay stats` lines:
+again every 10 seconds, when an address of the PC changes and when a
+connection fails, and the log says what it found. In the `relay stats` lines:
 
 - `upstream: Home Wi-Fi, 192.168.1.50, if 7` is where the devices' traffic
   leaves now (`automatic, ...` follows Windows' routing). `not connected (...)`

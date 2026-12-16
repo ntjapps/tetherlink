@@ -68,7 +68,7 @@ use crate::{
     dns::Dns,
     packet, ping,
     status::{Traffic, TrafficSource, UpstreamStatus},
-    upstream::Upstream,
+    upstream::{Failure, Upstream},
 };
 
 pub use self::stats::{human_bytes, Counter};
@@ -597,12 +597,15 @@ impl Relay {
             return;
         };
         let data = echo.data.to_vec();
-        let source = shared
-            .upstream
-            .egress()
-            .ok()
-            .flatten()
-            .map(|egress| egress.addr);
+        // No fallback to the routing while the shared connection is down.
+        let source = match shared.upstream.egress() {
+            Ok(egress) => egress.map(|egress| egress.addr),
+            Err(e) => {
+                shared.upstream.note_failure(Failure::Ping, &e);
+                debug!(%dst, "ping not sent: {e}");
+                return;
+            }
+        };
         self.tasks.spawn(async move {
             let _slot = slot;
             match ping::echo(dst, data, PING_TIMEOUT, source).await {
@@ -699,7 +702,10 @@ mod tests {
     use tokio::{net::UdpSocket, time::timeout};
 
     use super::*;
-    use crate::dhcp::{ClientFilter, Params, Pool};
+    use crate::{
+        dhcp::{ClientFilter, Params, Pool},
+        egress::Egress,
+    };
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
     const STEP: Duration = Duration::from_secs(5);
@@ -745,6 +751,15 @@ mod tests {
     }
 
     fn fixture_with(dns: Dns, dhcp: DhcpMode, mode: CaptureMode) -> Fixture {
+        fixture_upstream(dns, dhcp, mode, Upstream::fixed(None))
+    }
+
+    fn fixture_upstream(
+        dns: Dns,
+        dhcp: DhcpMode,
+        mode: CaptureMode,
+        upstream: Arc<Upstream>,
+    ) -> Fixture {
         let subnet = Subnet::parse("192.168.137.0/24").unwrap();
         let (capture, rx) = mpsc::channel(64);
         let (tx, injected) = mpsc::channel(64);
@@ -763,7 +778,7 @@ mod tests {
                 dhcp,
                 capture: mode,
                 udp_idle: Duration::from_secs(30),
-                upstream: Upstream::fixed(None),
+                upstream,
             },
             Arc::new(dns),
         )
@@ -799,7 +814,7 @@ mod tests {
     }
 
     fn no_dns() -> Dns {
-        Dns::new(Vec::new)
+        Dns::for_test(Vec::new(), 53)
     }
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
@@ -1079,6 +1094,112 @@ mod tests {
         let clients = f.relay.shared.clients.snapshot();
         assert_eq!(clients.len(), 1);
         assert!(clients[0].1.down_bytes > 0 && clients[0].1.up_bytes > 0);
+        cleanup(&f);
+    }
+
+    fn unavailable_upstream() -> Arc<Upstream> {
+        use crate::upstream::{Lookup, OwnAddrs, Resolved};
+        Upstream::new(
+            Some("Home Wi-Fi".into()),
+            Resolved::of(Lookup::Unavailable("no IPv4 address".into())),
+            OwnAddrs::default(),
+            Box::new(|| None),
+        )
+    }
+
+    #[tokio::test]
+    async fn pings_are_refused_while_the_shared_connection_is_down() {
+        let mut f = fixture_upstream(
+            no_dns(),
+            DhcpMode::Tetherlink,
+            CaptureMode::Local,
+            unavailable_upstream(),
+        );
+        let client = lease(&mut f).await;
+        let mut request = Vec::new();
+        PacketBuilder::ipv4(client.octets(), [203, 0, 113, 9], 64)
+            .icmpv4_echo_request(0x42, 7)
+            .write(&mut request, b"x")
+            .unwrap();
+        let capture = f.capture.clone();
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(request).await.unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "no ping may leave through another connection");
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.icmp.get(), 1);
+        assert_eq!(counters.upstream.unavailable.get(), 1);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn a_udp_mapping_ends_when_the_upstream_it_was_opened_on_goes_away() {
+        use crate::upstream::{Lookup, OwnAddrs, Resolved};
+        let egress = |last: u8| Egress {
+            if_index: 1,
+            addr: Ipv4Addr::new(127, 0, 0, last),
+        };
+        let upstream = Upstream::new(
+            Some("Loopback".into()),
+            Resolved::of(Lookup::Connected(egress(1))),
+            OwnAddrs::default(),
+            Box::new(|| None),
+        );
+        let mut f = fixture_upstream(
+            no_dns(),
+            DhcpMode::Tetherlink,
+            CaptureMode::Local,
+            upstream.clone(),
+        );
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dst = match server.local_addr().unwrap() {
+            SocketAddr::V4(addr) => addr,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let datagram = || Datagram {
+            dst,
+            payload: b"ping".to_vec(),
+        };
+        let client = SocketAddrV4::new(Ipv4Addr::new(192, 168, 137, 20), 5000);
+        let shared = f.relay.shared.clone();
+        let context = udp::Context {
+            shared: shared.clone(),
+            inject: f.relay.inject.clone(),
+            idle: Duration::from_secs(30),
+            permit: shared.flows.try_acquire(*client.ip()).unwrap(),
+        };
+        let task = f.relay.udp.open(client, datagram(), context).unwrap();
+        let handle = tokio::spawn(task);
+        // The first datagram goes out from the address it was opened with.
+        let mut buf = [0u8; 16];
+        let (n, from) = timeout(STEP, server.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(from.ip(), std::net::IpAddr::V4(egress(1).addr));
+        // Nothing changed: the mapping carries on.
+        assert!(matches!(f.relay.udp.send(client, datagram()), Sent::Queued));
+        timeout(STEP, server.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!handle.is_finished());
+        // The connection comes back with another address: the next datagram
+        // finds the old socket out of date and ends the mapping, so the one
+        // after that opens a socket on the new address.
+        upstream.apply(Resolved::of(Lookup::Connected(egress(2))));
+        assert!(matches!(f.relay.udp.send(client, datagram()), Sent::Queued));
+        timeout(STEP, handle).await.unwrap().unwrap();
+        assert!(matches!(
+            f.relay.udp.send(client, datagram()),
+            Sent::NoMapping(_)
+        ));
         cleanup(&f);
     }
 
