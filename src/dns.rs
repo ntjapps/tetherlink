@@ -154,7 +154,7 @@ impl Dns {
 /// cannot send to loopback (WSAEADDRNOTAVAIL, os error 10049). That resolver
 /// sends the query upstream itself, so this is not a fallback to another route.
 fn egress_for(server: IpAddr, egress: Option<Egress>) -> Option<Egress> {
-    if server.is_loopback() {
+    if server.to_canonical().is_loopback() {
         None
     } else {
         egress
@@ -255,7 +255,12 @@ pub fn select_servers(
         .collect();
     candidates.sort_by_key(|a| (Some(a.if_index) != default_route_if, a.if_index));
     let mut servers: Vec<IpAddr> = Vec::new();
-    for ip in candidates.iter().flat_map(|a| a.servers.iter().copied()) {
+    // An IPv4-mapped IPv6 server (Cloudflare WARP lists `::ffff:127.0.2.2`
+    // next to `127.0.2.2`) is the IPv4 server: asked over IPv4, and only once.
+    for ip in candidates
+        .iter()
+        .flat_map(|a| a.servers.iter().map(|ip| ip.to_canonical()))
+    {
         if usable_server(ip, hotspot_gateway) && !servers.contains(&ip) {
             servers.push(ip);
         }
@@ -415,12 +420,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ipv4_mapped_servers_are_asked_once_over_ipv4() {
+        let adapters = [AdapterDns {
+            if_index: 4,
+            up: true,
+            servers: [
+                "127.0.2.2",
+                "127.0.2.3",
+                "::ffff:127.0.2.2",
+                "::ffff:127.0.2.3",
+            ]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect(),
+        }];
+        let servers = select_servers(&adapters, Some(4), 6, Ipv4Addr::new(192, 168, 137, 1));
+        let expected: Vec<IpAddr> =
+            vec!["127.0.2.2".parse().unwrap(), "127.0.2.3".parse().unwrap()];
+        assert_eq!(servers, expected);
+    }
+
+    #[test]
     fn loopback_resolvers_are_reached_without_the_shared_connection() {
         let egress = Some(Egress {
             if_index: 4,
             addr: Ipv4Addr::new(100, 96, 0, 42),
         });
-        for local in ["127.0.2.2", "127.0.0.1", "::1"] {
+        for local in ["127.0.2.2", "127.0.0.1", "::1", "::ffff:127.0.2.2"] {
             assert_eq!(egress_for(local.parse().unwrap(), egress), None, "{local}");
         }
         for remote in ["1.1.1.1", "192.168.1.1", "2606:4700:4700::1111"] {

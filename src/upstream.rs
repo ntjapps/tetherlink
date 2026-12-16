@@ -468,7 +468,7 @@ impl Upstream {
     fn hold_against_upstream(&self, now: Instant, kind: Failure, error: &io::Error) {
         self.consecutive_faults.fetch_add(1, Ordering::Relaxed);
         *self.last_fault.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((now, format!("{}: {error}", kind.what())));
+            Some((now, format!("{}: {error}{}", kind.what(), hint(error))));
         if let Some(suppressed) = self.warning_due(kind, now) {
             let more = if suppressed > 0 {
                 format!(" ({suppressed} more of this kind since the last warning)")
@@ -476,8 +476,9 @@ impl Upstream {
                 String::new()
             };
             warn!(
-                "{} failed: {error}{more}; upstream: {}",
+                "{} failed: {error}{}{more}; upstream: {}",
                 kind.what(),
+                hint(error),
                 self.describe()
             );
         }
@@ -694,6 +695,21 @@ pub fn needs_refresh(error: &io::Error) -> bool {
 
 /// Whether a connect or bind error points at the upstream rather than at the
 /// destination (which refusing or resetting is its own business).
+/// A hint for errors whose cause is not obvious from the system's text.
+/// `PermissionDenied` (WSAEACCES, os error 10013) on a connect or send means a
+/// firewall rule on this PC refused it; a VPN that blocks traffic outside its
+/// tunnel (Cloudflare WARP, most corporate VPNs) does exactly that to the
+/// connection being shared.
+fn hint(error: &io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        " (blocked by a firewall or VPN on this PC: a VPN such as Cloudflare WARP blocks \
+         traffic outside its tunnel, so share the VPN's connection, choose Automatic, \
+         or turn the VPN off)"
+    } else {
+        ""
+    }
+}
+
 pub fn is_upstream_fault(error: &io::Error) -> bool {
     needs_refresh(error)
         || matches!(
@@ -794,6 +810,13 @@ mod tests {
     use io::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn permission_denied_gets_a_firewall_hint() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(hint(&denied).contains("Cloudflare WARP"));
+        assert_eq!(hint(&io::Error::from(io::ErrorKind::TimedOut)), "");
+    }
 
     fn egress(index: u32, last: u8) -> Egress {
         Egress {
