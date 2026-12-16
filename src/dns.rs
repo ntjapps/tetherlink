@@ -96,6 +96,12 @@ impl Dns {
             {
                 Ok(reply) => {
                     self.upstream.note_ok();
+                    debug!(
+                        %server,
+                        "DNS {} -> {}",
+                        crate::packet::dns_summary(query).unwrap_or_default(),
+                        crate::packet::dns_summary(&reply).unwrap_or_default()
+                    );
                     return if reply.len() <= max_reply {
                         Some(reply)
                     } else {
