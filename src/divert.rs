@@ -143,10 +143,17 @@ pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
 ///
 /// Packets tetherlink injects on this layer are not captured again, see
 /// [`capture_filter`].
+///
+/// The gateway address is the PC itself. Windows can send the PC's own
+/// connections with that source address (the hotspot interface has forwarding
+/// on), and they then pass this layer on their way to the upstream. They are
+/// the PC's traffic, not a client's, so they are left alone; taking them
+/// broke the PC's own internet while tetherlink ran.
 pub fn forward_filter(subnet: Subnet) -> String {
-    let (first, last) = (subnet.network(), subnet.broadcast());
+    let (first, last, gateway) = (subnet.network(), subnet.broadcast(), subnet.gateway());
     format!(
-        "ip and ((ip.SrcAddr >= {first} and ip.SrcAddr <= {last}) or \
+        "ip and ip.SrcAddr != {gateway} and ip.DstAddr != {gateway} and \
+         ((ip.SrcAddr >= {first} and ip.SrcAddr <= {last}) or \
          (ip.DstAddr >= {first} and ip.DstAddr <= {last}))"
     )
 }
@@ -800,7 +807,8 @@ mod tests {
         let forward = filters.forward.unwrap();
         assert_eq!(
             forward,
-            "ip and ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
+            "ip and ip.SrcAddr != 192.168.137.1 and ip.DstAddr != 192.168.137.1 and \
+             ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
              (ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255))"
         );
         // ifIdx is the destination interface at this layer, so it is not used;
@@ -815,7 +823,8 @@ mod tests {
         let subnet = Subnet::parse("10.20.0.0/16").unwrap();
         assert_eq!(
             forward_filter(subnet),
-            "ip and ((ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255) or \
+            "ip and ip.SrcAddr != 10.20.0.1 and ip.DstAddr != 10.20.0.1 and \
+             ((ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255) or \
              (ip.DstAddr >= 10.20.0.0 and ip.DstAddr <= 10.20.255.255))"
         );
     }
