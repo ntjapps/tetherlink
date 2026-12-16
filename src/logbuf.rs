@@ -64,6 +64,24 @@ impl LogBuffer {
         self.lock().lines.iter().cloned().collect()
     }
 
+    /// All kept lines as one text, oldest first, one per line, for copying
+    /// to the clipboard. `header` (e.g. the version) goes on the first line.
+    pub fn text(&self, header: &str) -> String {
+        let inner = self.lock();
+        let mut text = String::with_capacity(
+            header.len() + 1 + inner.lines.iter().map(|l| l.len() + 1).sum::<usize>(),
+        );
+        if !header.is_empty() {
+            text.push_str(header);
+            text.push('\n');
+        }
+        for line in &inner.lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
+
     /// How many lines have been pushed in total; changes whenever `lines()`
     /// would return something new.
     pub fn pushed(&self) -> u64 {
@@ -142,6 +160,20 @@ mod tests {
     fn capture(buffer: &LogBuffer, f: impl FnOnce()) {
         let subscriber = tracing_subscriber::registry().with(buffer.layer());
         tracing::subscriber::with_default(subscriber, f);
+    }
+
+    #[test]
+    fn text_has_the_header_then_every_kept_line() {
+        let buffer = LogBuffer::new(2);
+        for line in ["one", "two", "three"] {
+            buffer.push(line.to_string());
+        }
+        assert_eq!(
+            buffer.text("tetherlink v0.4.3"),
+            "tetherlink v0.4.3\ntwo\nthree\n"
+        );
+        assert_eq!(buffer.text(""), "two\nthree\n");
+        assert_eq!(LogBuffer::new(4).text(""), "");
     }
 
     #[test]
