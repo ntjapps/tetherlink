@@ -351,12 +351,86 @@ fn describe_udp(ip: &Ipv4<'_>) -> String {
     let csum = u16::from_be_bytes([d[6], d[7]]);
     let csum_ok =
         csum == 0 || checksum(&[&pseudo_header(ip.src, ip.dst, PROTO_UDP, d.len()), d]) == 0;
-    format!(
-        "UDP {}->{} udp_len={} csum={csum:#06x} csum_ok={csum_ok}",
+    let (sport, dport) = (
         u16::from_be_bytes([d[0], d[1]]),
         u16::from_be_bytes([d[2], d[3]]),
+    );
+    let mut text = format!(
+        "UDP {sport}->{dport} udp_len={} csum={csum:#06x} csum_ok={csum_ok}",
         u16::from_be_bytes([d[4], d[5]]),
-    )
+    );
+    if sport == 53 || dport == 53 {
+        if let Some(dns) = dns_summary(&d[UDP_HEADER..]) {
+            text.push_str(" | DNS ");
+            text.push_str(&dns);
+        }
+    }
+    text
+}
+
+/// A one-line summary of a DNS message: id, query or reply, response code,
+/// section counts and the first question (name and type). None if the
+/// message is too short to be DNS.
+pub fn dns_summary(m: &[u8]) -> Option<String> {
+    if m.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([m[0], m[1]]);
+    let reply = m[2] & 0x80 != 0;
+    let tc = m[2] & 0x02 != 0;
+    let rcode = m[3] & 0x0f;
+    let count = |i: usize| u16::from_be_bytes([m[i], m[i + 1]]);
+    let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
+    let rcode_name = match rcode {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        _ => "other",
+    };
+    let mut text = if reply {
+        format!("reply id={id:#06x} rcode={rcode_name}({rcode}) tc={tc} qd={qd} an={an} ns={ns} ar={ar}")
+    } else {
+        format!("query id={id:#06x} qd={qd} an={an} ns={ns} ar={ar}")
+    };
+    if qd > 0 {
+        let mut name = String::new();
+        let mut i = 12;
+        loop {
+            let len = usize::from(*m.get(i)?);
+            if len == 0 {
+                i += 1;
+                break;
+            }
+            if len & 0xc0 != 0 {
+                return Some(text);
+            }
+            let label = m.get(i + 1..i + 1 + len)?;
+            if !name.is_empty() {
+                name.push('.');
+            }
+            name.extend(
+                label
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }),
+            );
+            i += 1 + len;
+        }
+        let qtype = m.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+        let qtype_name = match qtype {
+            Some(1) => "A".to_string(),
+            Some(28) => "AAAA".to_string(),
+            Some(5) => "CNAME".to_string(),
+            Some(65) => "HTTPS".to_string(),
+            Some(12) => "PTR".to_string(),
+            Some(t) => t.to_string(),
+            None => "?".to_string(),
+        };
+        text.push_str(&format!(" name={name} type={qtype_name}"));
+    }
+    Some(text)
 }
 
 fn describe_icmp(m: &[u8]) -> String {
@@ -724,6 +798,22 @@ mod tests {
         out[last] ^= 0x01;
         assert!(!tcp_summary(&parse_ipv4(&out).unwrap()).unwrap().checksum_ok);
         assert!(tcp_summary(&parse_ipv4(&udp_packet(b"x")).unwrap()).is_none());
+    }
+
+    #[test]
+    fn dns_summary_decodes_queries_and_replies() {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x06google\x03com\x00\x00\x01\x00\x01");
+        let text = dns_summary(&q).unwrap();
+        assert!(text.contains("query id=0x1234"), "{text}");
+        assert!(text.contains("name=google.com type=A"), "{text}");
+        let mut r = q.clone();
+        r[2] = 0x81;
+        r[3] = 0x83;
+        let text = dns_summary(&r).unwrap();
+        assert!(text.contains("reply"), "{text}");
+        assert!(text.contains("rcode=NXDOMAIN(3)"), "{text}");
+        assert!(dns_summary(&[0; 5]).is_none());
     }
 
     #[test]
