@@ -81,6 +81,17 @@ official release. If `tetherlink start` reports that WinDivert could not be
 opened, the message includes the Windows error code and a hint; an antivirus
 exclusion for the folder usually helps.
 
+### Updating WinDivert
+
+When the hotspot stops, and when tetherlink exits, it closes its WinDivert
+handles and asks Windows to unload the WinDivert driver, so `WinDivert64.sys`
+is not left locked and can be replaced right after tetherlink has closed. This
+is best effort: if another program still uses WinDivert (another capture or
+firewall tool, or a second copy of tetherlink), or Windows refuses, the driver
+stays loaded and the file remains locked. Close the other program, then run
+`sc stop WinDivert` from an elevated terminal (or reboot) before replacing the
+file.
+
 ## Usage
 
 1. Download a build and unzip it into a folder that only administrators can

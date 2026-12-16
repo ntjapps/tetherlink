@@ -87,7 +87,13 @@ impl Dns {
         let servers = self.servers();
         let mut last = io::Error::other("no DNS servers are known");
         for &server in servers.iter() {
-            match ask(egress, SocketAddr::new(server, self.port), query).await {
+            match ask(
+                egress_for(server, egress),
+                SocketAddr::new(server, self.port),
+                query,
+            )
+            .await
+            {
                 Ok(reply) => {
                     self.upstream.note_ok();
                     return if reply.len() <= max_reply {
@@ -125,7 +131,7 @@ impl Dns {
         let mut last = io::Error::other("no DNS server reachable");
         for &server in servers.iter() {
             let addr = SocketAddr::new(server, self.port);
-            match egress::connect_tcp(egress, addr, TCP_CONNECT_TIMEOUT).await {
+            match egress::connect_tcp(egress_for(server, egress), addr, TCP_CONNECT_TIMEOUT).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last = e,
             }
@@ -139,6 +145,19 @@ impl Dns {
     fn failed(&self, error: &io::Error) {
         self.upstream.note_failure(Failure::Dns, error);
         self.upstream.request_refresh();
+    }
+}
+
+/// The egress to reach DNS `server` through. A loopback server is a resolver
+/// running on this PC (Cloudflare WARP's 127.0.2.2, a local DNS proxy): it is
+/// reached directly, because a socket bound to the shared connection's address
+/// cannot send to loopback (WSAEADDRNOTAVAIL, os error 10049). That resolver
+/// sends the query upstream itself, so this is not a fallback to another route.
+fn egress_for(server: IpAddr, egress: Option<Egress>) -> Option<Egress> {
+    if server.is_loopback() {
+        None
+    } else {
+        egress
     }
 }
 
@@ -394,6 +413,25 @@ mod tests {
     use tokio::net::UdpSocket;
 
     use super::*;
+
+    #[test]
+    fn loopback_resolvers_are_reached_without_the_shared_connection() {
+        let egress = Some(Egress {
+            if_index: 4,
+            addr: Ipv4Addr::new(100, 96, 0, 42),
+        });
+        for local in ["127.0.2.2", "127.0.0.1", "::1"] {
+            assert_eq!(egress_for(local.parse().unwrap(), egress), None, "{local}");
+        }
+        for remote in ["1.1.1.1", "192.168.1.1", "2606:4700:4700::1111"] {
+            assert_eq!(
+                egress_for(remote.parse().unwrap(), egress),
+                egress,
+                "{remote}"
+            );
+        }
+        assert_eq!(egress_for("127.0.2.2".parse().unwrap(), None), None);
+    }
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
 
