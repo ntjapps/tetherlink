@@ -486,6 +486,17 @@ impl App {
             self.shown_log = self.logs.lines();
             self.shown_log_pushed = pushed;
         }
+        ui.horizontal(|ui| {
+            ui.weak(format!("{} lines", self.shown_log.len()));
+            if ui
+                .small_button("Copy all")
+                .on_hover_text("Copy every log line shown, with the version, to the clipboard")
+                .clicked()
+            {
+                let header = format!("tetherlink {}", tetherlink::version::display());
+                ui.ctx().copy_text(self.logs.text(&header));
+            }
+        });
         let area = egui::ScrollArea::vertical().id_salt("log");
         area.max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
             for line in &self.shown_log {
