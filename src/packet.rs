@@ -209,6 +209,97 @@ pub fn build_udp_packets(
     packets
 }
 
+/// The fields of a TCP segment that show how a connection is going, for the
+/// trace log: ports, sequence and acknowledgement numbers, flags, window,
+/// payload size, the MSS and window scale a SYN offers, and whether the TCP
+/// checksum is valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpSummary {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: String,
+    pub window: u16,
+    pub payload: usize,
+    pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
+    pub checksum_ok: bool,
+}
+
+/// Summarise the TCP segment carried by `ip`, or None if it is not a whole,
+/// well-formed TCP segment.
+pub fn tcp_summary(ip: &Ipv4<'_>) -> Option<TcpSummary> {
+    if ip.protocol != PROTO_TCP || ip.fragment {
+        return None;
+    }
+    let segment = ip.payload;
+    if segment.len() < 20 {
+        return None;
+    }
+    let header_len = usize::from(segment[12] >> 4) * 4;
+    if header_len < 20 || header_len > segment.len() {
+        return None;
+    }
+    let word = |at: usize| {
+        u32::from_be_bytes([
+            segment[at],
+            segment[at + 1],
+            segment[at + 2],
+            segment[at + 3],
+        ])
+    };
+    let bits = segment[13];
+    let names = [
+        (0x02, "SYN"),
+        (0x10, "ACK"),
+        (0x08, "PSH"),
+        (0x01, "FIN"),
+        (0x04, "RST"),
+        (0x20, "URG"),
+    ];
+    let flags = names
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",");
+    let (mut mss, mut window_scale) = (None, None);
+    let mut options = &segment[20..header_len];
+    while let Some(&kind) = options.first() {
+        match kind {
+            0 => break,
+            1 => options = &options[1..],
+            _ => {
+                let Some(&len) = options.get(1) else { break };
+                let len = usize::from(len);
+                if len < 2 || len > options.len() {
+                    break;
+                }
+                match (kind, len) {
+                    (2, 4) => mss = Some(u16::from_be_bytes([options[2], options[3]])),
+                    (3, 3) => window_scale = Some(options[2]),
+                    _ => {}
+                }
+                options = &options[len..];
+            }
+        }
+    }
+    let pseudo = pseudo_header(ip.src, ip.dst, PROTO_TCP, segment.len());
+    Some(TcpSummary {
+        src_port: u16::from_be_bytes([segment[0], segment[1]]),
+        dst_port: u16::from_be_bytes([segment[2], segment[3]]),
+        seq: word(4),
+        ack: word(8),
+        flags,
+        window: u16::from_be_bytes([segment[14], segment[15]]),
+        payload: segment.len() - header_len,
+        mss,
+        window_scale,
+        checksum_ok: checksum(&[&pseudo, segment]) == 0,
+    })
+}
+
 /// Recompute the IPv4 header checksum and the TCP/UDP checksum of a captured
 /// packet in place. The capture driver may hand over packets whose checksums
 /// were left for the network card to fill in. Returns false if the packet is
@@ -444,6 +535,37 @@ mod tests {
         // A reply is not a request.
         assert!(parse_echo_request(&echo_reply_message(9, 3, b"ping")).is_none());
         assert!(parse_echo_request(&message[..7]).is_none());
+    }
+
+    #[test]
+    fn tcp_summary_reads_flags_numbers_options_and_checksum() {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(CLIENT.octets(), [198, 51, 100, 7], 64)
+            .tcp(5000, 443, 77, 4096)
+            .syn()
+            .ack(9)
+            .options(&[
+                etherparse::TcpOptionElement::MaximumSegmentSize(1460),
+                etherparse::TcpOptionElement::WindowScale(7),
+            ])
+            .unwrap()
+            .write(&mut out, b"abc")
+            .unwrap();
+        let summary = tcp_summary(&parse_ipv4(&out).unwrap()).unwrap();
+        assert_eq!(
+            (summary.src_port, summary.dst_port, summary.seq, summary.ack),
+            (5000, 443, 77, 9)
+        );
+        assert_eq!(summary.flags, "SYN,ACK");
+        assert_eq!(summary.window, 4096);
+        assert_eq!(summary.payload, 3);
+        assert_eq!((summary.mss, summary.window_scale), (Some(1460), Some(7)));
+        assert!(summary.checksum_ok);
+
+        let last = out.len() - 1;
+        out[last] ^= 0x01;
+        assert!(!tcp_summary(&parse_ipv4(&out).unwrap()).unwrap().checksum_ok);
+        assert!(tcp_summary(&parse_ipv4(&udp_packet(b"x")).unwrap()).is_none());
     }
 
     #[test]
