@@ -14,6 +14,7 @@ pub mod controller;
 mod dhcp;
 mod divert;
 mod dns;
+mod driver;
 mod egress;
 mod forwarding;
 mod hotspot;
