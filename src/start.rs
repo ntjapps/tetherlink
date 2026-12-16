@@ -164,8 +164,9 @@ async fn serve_inner(
     if cfg.hotspot.method == HotspotMethod::MobileHotspot {
         info!(
             "hotspot.method is \"mobile-hotspot\": Windows' Internet Connection Sharing is \
-             switched on for the hotspot by Mobile Hotspot; tetherlink captures the clients' \
-             packets first and relays them itself"
+             switched on for the hotspot by Mobile Hotspot and may still route the clients' \
+             traffic; tetherlink relays it itself and drops every packet toward the clients \
+             that it did not send"
         );
     }
     match cfg.dhcp.mode {

@@ -26,6 +26,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::config::HotspotBand;
+
 /// Whether a connection may be shared, as `TetheringCapability` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tethering {
@@ -213,7 +215,10 @@ pub fn failure_message(status_code: i32, additional: &str) -> String {
         8 => "the network connection has limited connectivity",
         9 => "Mobile Hotspot is already on",
         10 => "a radio restriction prevents it (airplane mode or a policy)",
-        11 => "the Wi-Fi band is in use by another connection and interferes",
+        11 => {
+            "the Wi-Fi band is in use by another connection and interferes (another \
+             hotspot.band may help)"
+        }
         _ => "unknown error",
     };
     let additional = additional.trim();
@@ -221,6 +226,36 @@ pub fn failure_message(status_code: i32, additional: &str) -> String {
         text.to_owned()
     } else {
         format!("{text} ({additional})")
+    }
+}
+
+/// What to do about the configured band, given which bands the adapter
+/// reports as supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandPlan {
+    /// The band to set; None: leave Mobile Hotspot's own setting alone.
+    pub apply: Option<HotspotBand>,
+    /// The configured band cannot be used, so `apply` is a fallback.
+    pub fell_back: bool,
+}
+
+/// Decide which band to set. `supported` answers for a band: Some(true) or
+/// Some(false) as the adapter says, None when Windows cannot tell (an older
+/// Windows without the band API). An unsupported band falls back to the
+/// automatic one, and to leaving the setting alone if that is not supported
+/// either.
+pub fn plan_band(wanted: HotspotBand, supported: impl Fn(HotspotBand) -> Option<bool>) -> BandPlan {
+    if supported(wanted) == Some(true) {
+        return BandPlan {
+            apply: Some(wanted),
+            fell_back: false,
+        };
+    }
+    let apply = (wanted != HotspotBand::Auto && supported(HotspotBand::Auto) == Some(true))
+        .then_some(HotspotBand::Auto);
+    BandPlan {
+        apply,
+        fell_back: wanted != HotspotBand::Auto,
     }
 }
 
@@ -263,6 +298,7 @@ mod win {
         Networking::{
             Connectivity::{ConnectionProfile, NetworkInformation},
             NetworkOperators::{
+                NetworkOperatorTetheringAccessPointConfiguration,
                 NetworkOperatorTetheringManager as Manager,
                 NetworkOperatorTetheringOperationResult, TetheringOperationStatus,
                 TetheringOperationalState, TetheringWiFiBand,
@@ -271,12 +307,58 @@ mod win {
         Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
     };
 
-    use super::{choose, failure_message, Candidate, Level, State, Tethering};
+    use super::{choose, failure_message, plan_band, Candidate, Level, State, Tethering};
+    use crate::config::HotspotBand;
 
     /// How long starting or stopping may take.
     const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
     /// How often `down` looks at whether Mobile Hotspot is still on.
     const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn windows_band(band: HotspotBand) -> TetheringWiFiBand {
+        match band {
+            HotspotBand::Auto => TetheringWiFiBand::Auto,
+            HotspotBand::Ghz2_4 => TetheringWiFiBand::TwoPointFourGigahertz,
+            HotspotBand::Ghz5 => TetheringWiFiBand::FiveGigahertz,
+            HotspotBand::Ghz6 => TetheringWiFiBand::SixGigahertz,
+        }
+    }
+
+    /// Set the band on the access point configuration. The band API is newer
+    /// Windows only; a band the adapter does not support (or an API that is
+    /// missing) falls back to the automatic band, with a warning.
+    fn apply_band(config: &NetworkOperatorTetheringAccessPointConfiguration, wanted: HotspotBand) {
+        let plan = plan_band(wanted, |band| {
+            match config.IsBandSupported(windows_band(band)) {
+                Ok(supported) => Some(supported),
+                Err(e) => {
+                    debug!("Mobile Hotspot band {} not available: {e}", band.as_str());
+                    None
+                }
+            }
+        });
+        if plan.fell_back {
+            match plan.apply {
+                Some(_) => warn!(
+                    "Mobile Hotspot does not support the {} band here; using the automatic band",
+                    wanted.as_str()
+                ),
+                None => warn!(
+                    "Mobile Hotspot does not support the {} band here and has no band setting; \
+                     leaving the band as Windows has it",
+                    wanted.as_str()
+                ),
+            }
+        }
+        let Some(band) = plan.apply else {
+            debug!("Mobile Hotspot band not set");
+            return;
+        };
+        match config.SetBand(windows_band(band)) {
+            Ok(()) => info!(band = band.as_str(), "Mobile Hotspot band set"),
+            Err(e) => warn!("Mobile Hotspot band {} not set: {e}", band.as_str()),
+        }
+    }
 
     /// Mobile Hotspot, started by tetherlink. Dropping it stops it.
     pub struct Hotspot {
@@ -289,7 +371,12 @@ mod win {
     impl Hotspot {
         /// Choose a connection to share, set Mobile Hotspot's name and
         /// passphrase, and turn it on.
-        pub async fn start(ssid: &str, passphrase: &str, share_from: Option<&str>) -> Result<Self> {
+        pub async fn start(
+            ssid: &str,
+            passphrase: &str,
+            share_from: Option<&str>,
+            band: HotspotBand,
+        ) -> Result<Self> {
             // WinRT needs the thread to be in the multithreaded apartment. An
             // error just means COM was already initialised, which is fine.
             // SAFETY: plain COM/WinRT initialisation call with a valid flag.
@@ -325,16 +412,7 @@ mod win {
             let config = manager.GetCurrentAccessPointConfiguration()?;
             config.SetSsid(&HSTRING::from(ssid))?;
             config.SetPassphrase(&HSTRING::from(passphrase))?;
-            // Newer Windows only: let Windows pick the band.
-            match config.IsBandSupported(TetheringWiFiBand::Auto) {
-                Ok(true) => {
-                    if let Err(e) = config.SetBand(TetheringWiFiBand::Auto) {
-                        debug!("Mobile Hotspot band not set: {e}");
-                    }
-                }
-                Ok(false) => debug!("Mobile Hotspot has no automatic band"),
-                Err(e) => debug!("Mobile Hotspot band not available: {e}"),
-            }
+            apply_band(&config, band);
             timeout(
                 OPERATION_TIMEOUT,
                 manager.ConfigureAccessPointAsync(&config)?,
@@ -537,6 +615,8 @@ mod win {
 mod other {
     use anyhow::{bail, Result};
 
+    use crate::config::HotspotBand;
+
     /// Uninhabited: Mobile Hotspot only exists on Windows.
     pub enum Hotspot {}
 
@@ -545,6 +625,7 @@ mod other {
             _ssid: &str,
             _passphrase: &str,
             _share_from: Option<&str>,
+            _band: HotspotBand,
         ) -> Result<Self> {
             bail!("tetherlink runs on Windows only")
         }
@@ -678,5 +759,27 @@ mod tests {
         assert!(failure_message(10, "").contains("radio restriction"));
         assert!(failure_message(11, "").contains("band"));
         assert_eq!(failure_message(1, ""), "unknown error");
+    }
+
+    #[test]
+    fn band_plan_uses_a_supported_band_and_falls_back_to_auto() {
+        use HotspotBand::*;
+        let all = |_| Some(true);
+        for band in HotspotBand::ALL {
+            let plan = plan_band(band, all);
+            assert_eq!((plan.apply, plan.fell_back), (Some(band), false));
+        }
+        // 6 GHz is not supported: automatic instead, and the caller warns.
+        let no_6 = |band| Some(band != Ghz6);
+        let plan = plan_band(Ghz6, no_6);
+        assert_eq!((plan.apply, plan.fell_back), (Some(Auto), true));
+        assert_eq!(plan_band(Ghz5, no_6).apply, Some(Ghz5));
+        // Nothing is supported, or Windows has no band API: leave it alone.
+        for none in [|_| Some(false), |_| None] {
+            let plan = plan_band(Ghz5, none);
+            assert_eq!((plan.apply, plan.fell_back), (None, true));
+            let plan = plan_band(Auto, none);
+            assert_eq!((plan.apply, plan.fell_back), (None, false));
+        }
     }
 }

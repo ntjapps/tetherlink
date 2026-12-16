@@ -177,6 +177,7 @@ struct Health {
     first_client_packet: Option<Instant>,
     saw_remote_traffic: bool,
     warned_no_remote_traffic: bool,
+    warned_foreign_reply: bool,
     last_stats: Instant,
     last_flow_limit_warning: Option<Instant>,
 }
@@ -243,6 +244,7 @@ impl Relay {
                 first_client_packet: None,
                 saw_remote_traffic: false,
                 warned_no_remote_traffic: false,
+                warned_foreign_reply: false,
                 last_stats: Instant::now(),
                 last_flow_limit_warning: None,
             },
@@ -352,6 +354,24 @@ impl Relay {
 
         match action {
             Action::Dhcp => self.on_dhcp(&packet, engine, lease_path, now).await,
+            Action::Drop(classify::Reason::ForeignReply) => {
+                shared
+                    .counters
+                    .dropped(classify::Reason::ForeignReply)
+                    .bump();
+                if !self.health.warned_foreign_reply {
+                    self.health.warned_foreign_reply = true;
+                    info!(
+                        ?src,
+                        ?dst,
+                        ?layer,
+                        "dropped a reply that tetherlink did not send (Windows is also routing \
+                         the hotspot clients); tetherlink stays the only router"
+                    );
+                }
+                tracing::trace!("dropped foreign reply {}", packet::describe(&packet));
+                Ok(())
+            }
             Action::Drop(reason) => {
                 shared.counters.dropped(reason).bump();
                 debug!(?src, ?dst, ?reason, ?layer, "dropped a captured packet");
@@ -1261,6 +1281,35 @@ mod tests {
         );
         assert!(relay.shared.clients.snapshot().is_empty());
         assert!(relay.health.first_client_packet.is_none());
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn replies_that_tetherlink_did_not_send_are_dropped_and_not_a_client() {
+        let mut f = fixture_with(no_dns(), DhcpMode::Tetherlink, CaptureMode::Forward);
+        let mut reply = Vec::new();
+        PacketBuilder::ipv4([93, 184, 216, 34], [192, 168, 137, 20], 62)
+            .tcp(443, 50000, 1, 8192)
+            .syn()
+            .write(&mut reply, &[])
+            .unwrap();
+        let capture = f.capture.on(Layer::Forward);
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            capture.send(reply).await.unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "nothing may be sent back");
+        let relay = &f.relay;
+        let counters = &relay.shared.counters;
+        assert_eq!(counters.dropped(classify::Reason::ForeignReply).get(), 1);
+        assert_eq!(counters.dropped(classify::Reason::BadSource).get(), 0);
+        assert!(relay.shared.clients.snapshot().is_empty());
+        assert!(relay.health.first_client_packet.is_none());
+        assert!(relay.health.warned_foreign_reply);
         cleanup(&f);
     }
 

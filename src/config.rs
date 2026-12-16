@@ -55,6 +55,9 @@ pub struct Hotspot {
     /// How the access point is created.
     #[serde(default)]
     pub method: HotspotMethod,
+    /// The Wi-Fi band of the access point. Only `mobile-hotspot` can honour it.
+    #[serde(default)]
+    pub band: HotspotBand,
     /// The name of the network connection to share (as Settings > Network
     /// shows it). The clients' traffic leaves through it, whatever Windows
     /// would route it through; with `mobile-hotspot` Windows also shares it
@@ -68,10 +71,45 @@ pub struct Hotspot {
 #[serde(rename_all = "kebab-case")]
 pub enum HotspotMethod {
     /// Windows' own Mobile Hotspot (tetherlink replaces its DHCP and routing).
+    /// Windows' Internet Connection Sharing runs next to tetherlink and may
+    /// still route the clients' traffic, which tetherlink then drops.
     #[default]
     MobileHotspot,
     /// A Wi-Fi Direct advertisement publisher in legacy mode.
     WifiDirect,
+}
+
+/// The Wi-Fi band of the access point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum HotspotBand {
+    /// Windows chooses.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2.4ghz")]
+    Ghz2_4,
+    #[serde(rename = "5ghz")]
+    Ghz5,
+    #[serde(rename = "6ghz")]
+    Ghz6,
+}
+
+impl HotspotBand {
+    pub const ALL: [HotspotBand; 4] = [
+        HotspotBand::Auto,
+        HotspotBand::Ghz2_4,
+        HotspotBand::Ghz5,
+        HotspotBand::Ghz6,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotspotBand::Auto => "auto",
+            HotspotBand::Ghz2_4 => "2.4ghz",
+            HotspotBand::Ghz5 => "5ghz",
+            HotspotBand::Ghz6 => "6ghz",
+        }
+    }
 }
 
 impl HotspotMethod {
@@ -91,6 +129,7 @@ impl std::fmt::Debug for Hotspot {
             .field("passphrase", &"<hidden>")
             .field("wifi_direct_connections", &self.wifi_direct_connections)
             .field("method", &self.method)
+            .field("band", &self.band)
             .field("share_from", &self.share_from)
             .finish()
     }
@@ -731,6 +770,39 @@ mod tests {
         for bad in ["wifi_direct", "Mobile-Hotspot", "ics", ""] {
             let err = Config::parse(&with_network(&format!("method = \"{bad}\"\n")));
             assert!(err.is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn band_defaults_to_auto_and_is_parsed_from_its_four_names() {
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert_eq!(cfg.hotspot.band, HotspotBand::Auto);
+        assert_eq!(HotspotBand::default().as_str(), "auto");
+        for (name, want) in [
+            ("auto", HotspotBand::Auto),
+            ("2.4ghz", HotspotBand::Ghz2_4),
+            ("5ghz", HotspotBand::Ghz5),
+            ("6ghz", HotspotBand::Ghz6),
+        ] {
+            let cfg = Config::parse(&with_network(&format!("band = \"{name}\"\n"))).unwrap();
+            assert_eq!(cfg.hotspot.band, want);
+            assert_eq!(want.as_str(), name);
+            assert!(HotspotBand::ALL.contains(&want));
+        }
+        for bad in ["2.4", "5GHz", "5 ghz", "7ghz", "both", ""] {
+            let err = Config::parse(&with_network(&format!("band = \"{bad}\"\n")));
+            assert!(err.is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn band_is_accepted_with_either_method() {
+        for method in ["mobile-hotspot", "wifi-direct"] {
+            let text = with_network(&format!("method = \"{method}\"\nband = \"5ghz\"\n"));
+            assert_eq!(
+                Config::parse(&text).unwrap().hotspot.band,
+                HotspotBand::Ghz5
+            );
         }
     }
 
