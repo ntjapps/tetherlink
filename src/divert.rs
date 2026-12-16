@@ -404,12 +404,29 @@ mod win {
         }
     }
 
+    /// Stops the WinDivert driver service when dropped. Declared last in
+    /// `Handles`, so it runs after the handles are closed: a driver that
+    /// still has handles open cannot be unloaded.
+    struct DriverRelease;
+
+    impl Drop for DriverRelease {
+        fn drop(&mut self) {
+            crate::driver::stop_service();
+        }
+    }
+
     /// The capture handles of a session, shared by the WinDivert threads.
+    /// When the last reference goes the handles are closed (in field order),
+    /// and then the driver is stopped. It exists only once WinDivert has been
+    /// opened by this process, so a process that never opened it never stops
+    /// the driver.
     struct Handles {
         network: Handle,
         forward: Option<Handle>,
         /// Set before the handles are shut down on purpose.
         closing: AtomicBool,
+        /// Keep last: dropped after the handles above.
+        _release: DriverRelease,
     }
 
     impl Handles {
@@ -429,12 +446,17 @@ mod win {
         }
     }
 
-    /// Stops the capture when dropped: the receiving threads are woken and
-    /// joined, so nothing is taken from Windows afterwards. The sending thread
-    /// ends once the relay has dropped its end of the channel.
+    /// Stops the capture when dropped: the threads are woken and joined, so
+    /// nothing is taken from Windows afterwards, then the handles are closed
+    /// (they go with the last reference, which this is by then) and the
+    /// driver is asked to unload so that `WinDivert64.sys` is not left locked.
     pub struct Guard {
+        // Dropped after the `drop` below has joined the threads.
         handles: Arc<Handles>,
         recv_threads: Vec<JoinHandle<()>>,
+        send_thread: Option<JoinHandle<()>>,
+        /// A sender of the injection channel, to wake the sending thread.
+        wake: Option<mpsc::Sender<Outgoing>>,
     }
 
     impl Drop for Guard {
@@ -442,6 +464,19 @@ mod win {
             self.handles.closing.store(true, Ordering::SeqCst);
             self.handles.shutdown();
             for thread in self.recv_threads.drain(..) {
+                let _ = thread.join();
+            }
+            // The relay still holds senders, so the sending thread would sit
+            // in `blocking_recv`: an empty packet wakes it, it sees `closing`
+            // and ends. If the channel is full it is busy and sees the flag
+            // on its next packet.
+            if let Some(wake) = self.wake.take() {
+                let _ = wake.try_send(Outgoing {
+                    layer: Layer::Network,
+                    packet: Vec::new(),
+                });
+            }
+            if let Some(thread) = self.send_thread.take() {
                 let _ = thread.join();
             }
             debug!("packet capture stopped");
@@ -453,24 +488,26 @@ mod win {
     pub fn open(filters: &Filters, hotspot_if: u32) -> Result<(Wire, Guard)> {
         let api = api()?;
         let network = Handle::open(api, &filters.network, LAYER_NETWORK, "network")?;
-        let forward = filters
-            .forward
-            .as_deref()
-            .map(|filter| Handle::open(api, filter, LAYER_NETWORK_FORWARD, "forward"))
-            .transpose()?;
+        // WinDivert is open from here on: if the forward handle cannot be
+        // opened, dropping `handles` closes the first one and stops the driver.
+        let mut handles = Handles {
+            network,
+            forward: None,
+            closing: AtomicBool::new(false),
+            _release: DriverRelease,
+        };
+        if let Some(filter) = filters.forward.as_deref() {
+            handles.forward = Some(Handle::open(api, filter, LAYER_NETWORK_FORWARD, "forward")?);
+        }
         info!(
             "packet capture started{}",
-            if forward.is_some() {
+            if handles.forward.is_some() {
                 " (network and forward layers)"
             } else {
                 ""
             }
         );
-        let handles = Arc::new(Handles {
-            network,
-            forward,
-            closing: AtomicBool::new(false),
-        });
+        let handles = Arc::new(handles);
         let io = Arc::new(WireIo::default());
         let (capture_tx, capture_rx) = mpsc::channel(CHANNEL_PACKETS);
         let (inject_tx, inject_rx) = mpsc::channel(CHANNEL_PACKETS);
@@ -480,6 +517,8 @@ mod win {
         let mut guard = Guard {
             handles: handles.clone(),
             recv_threads: Vec::new(),
+            send_thread: None,
+            wake: Some(inject_tx.clone()),
         };
         let layers = std::iter::once(Layer::Network)
             .chain(handles.forward.is_some().then_some(Layer::Forward));
@@ -494,10 +533,11 @@ mod win {
         drop(capture_tx);
         {
             let (handles, io) = (handles.clone(), io.clone());
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("divert-send".into())
                 .spawn(move || send_loop(&handles, hotspot_if, inject_rx, &io))
                 .context("starting the injection thread")?;
+            guard.send_thread = Some(thread);
         }
         Ok((
             Wire {
