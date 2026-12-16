@@ -643,8 +643,8 @@ fn capture_label(mode: CaptureMode) -> &'static str {
 
 fn method_label(method: HotspotMethod) -> &'static str {
     match method {
-        HotspotMethod::MobileHotspot => "Mobile Hotspot (default)",
-        HotspotMethod::WifiDirect => "Wi-Fi Direct",
+        HotspotMethod::MobileHotspot => "Mobile Hotspot",
+        HotspotMethod::WifiDirect => "Wi-Fi Direct (default)",
     }
 }
 
@@ -652,7 +652,7 @@ fn method_picker(ui: &mut egui::Ui, method: &mut HotspotMethod) {
     egui::ComboBox::from_id_salt("method")
         .selected_text(method_label(*method))
         .show_ui(ui, |ui| {
-            for choice in [HotspotMethod::MobileHotspot, HotspotMethod::WifiDirect] {
+            for choice in [HotspotMethod::WifiDirect, HotspotMethod::MobileHotspot] {
                 ui.selectable_value(method, choice, method_label(choice));
             }
         });

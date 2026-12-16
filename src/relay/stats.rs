@@ -61,6 +61,7 @@ pub struct Counters {
     drop_fragment: Counter,
     drop_oversize: Counter,
     drop_source: Counter,
+    drop_foreign_reply: Counter,
     drop_not_leased: Counter,
     drop_blocked: Counter,
     drop_protocol: Counter,
@@ -81,6 +82,7 @@ impl Counters {
             Reason::Fragment => &self.drop_fragment,
             Reason::Oversize => &self.drop_oversize,
             Reason::BadSource => &self.drop_source,
+            Reason::ForeignReply => &self.drop_foreign_reply,
             Reason::NotLeased => &self.drop_not_leased,
             Reason::BlockedDestination => &self.drop_blocked,
             Reason::Protocol => &self.drop_protocol,
@@ -93,6 +95,7 @@ impl Counters {
             &self.drop_fragment,
             &self.drop_oversize,
             &self.drop_source,
+            &self.drop_foreign_reply,
             &self.drop_not_leased,
             &self.drop_blocked,
             &self.drop_protocol,
@@ -118,6 +121,7 @@ impl Counters {
             ("dropped_malformed", &self.drop_malformed),
             ("dropped_oversize", &self.drop_oversize),
             ("dropped_source", &self.drop_source),
+            ("dropped_foreign_reply", &self.drop_foreign_reply),
             ("dropped_not_leased", &self.drop_not_leased),
             ("dropped_blocked_destination", &self.drop_blocked),
             ("dropped_protocol", &self.drop_protocol),
@@ -137,7 +141,7 @@ impl Counters {
              tcp_connect_failed={} flow_limit={} udp_fragmented={} udp_filtered={} \
              udp_queue_full={} udp_send_failed={} fragments={} reassembled={} \
              connect_timeout={} udp_open_failed={} dns_failed={} upstream_not_connected={} | dropped: malformed={} \
-             fragment={} oversize={} source={} not_leased={} blocked_destination={} protocol={}",
+             fragment={} oversize={} source={} foreign_reply={} not_leased={} blocked_destination={} protocol={}",
             self.captured.get(),
             self.captured_forward.get(),
             self.dhcp.get(),
@@ -162,6 +166,7 @@ impl Counters {
             self.drop_fragment.get(),
             self.drop_oversize.get(),
             self.drop_source.get(),
+            self.drop_foreign_reply.get(),
             self.drop_not_leased.get(),
             self.drop_blocked.get(),
             self.drop_protocol.get(),
@@ -412,14 +417,16 @@ mod tests {
         counters.dropped(Reason::NotLeased).bump();
         counters.dropped(Reason::NotLeased).bump();
         counters.dropped(Reason::Fragment).bump();
+        counters.dropped(Reason::ForeignReply).bump();
         assert_eq!(counters.dropped(Reason::NotLeased).get(), 2);
         assert_eq!(counters.dropped(Reason::Malformed).get(), 0);
-        assert_eq!(counters.dropped_total(), 3);
+        assert_eq!(counters.dropped_total(), 4);
         counters.captured.bump();
         let text = counters.breakdown();
         assert!(text.contains("captured=1"), "{text}");
         assert!(text.contains("not_leased=2"), "{text}");
         assert!(text.contains("fragment=1"), "{text}");
+        assert!(text.contains("foreign_reply=1"), "{text}");
     }
 
     #[test]

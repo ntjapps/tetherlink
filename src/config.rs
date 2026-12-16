@@ -68,9 +68,11 @@ pub struct Hotspot {
 #[serde(rename_all = "kebab-case")]
 pub enum HotspotMethod {
     /// Windows' own Mobile Hotspot (tetherlink replaces its DHCP and routing).
-    #[default]
+    /// Opt-in: Windows' Internet Connection Sharing runs next to tetherlink and
+    /// may still route the clients' traffic, which tetherlink then drops.
     MobileHotspot,
     /// A Wi-Fi Direct advertisement publisher in legacy mode.
+    #[default]
     WifiDirect,
 }
 
@@ -711,11 +713,11 @@ mod tests {
     }
 
     #[test]
-    fn method_defaults_to_mobile_hotspot() {
+    fn method_defaults_to_wifi_direct() {
         let cfg = Config::parse(&with_network("")).unwrap();
-        assert_eq!(cfg.hotspot.method, HotspotMethod::MobileHotspot);
+        assert_eq!(cfg.hotspot.method, HotspotMethod::WifiDirect);
         assert_eq!(cfg.hotspot.share_from, None);
-        assert_eq!(HotspotMethod::default().as_str(), "mobile-hotspot");
+        assert_eq!(HotspotMethod::default().as_str(), "wifi-direct");
     }
 
     #[test]
@@ -738,20 +740,19 @@ mod tests {
     fn mobile_hotspot_needs_the_windows_subnet() {
         let network = "[network]\nsubnet = \"10.5.0.0/16\"\ndhcp_range_start = \"10.5.1.10\"\n\
                        dhcp_range_end = \"10.5.1.200\"\nlease_hours = 1\n";
-        let err = Config::parse(&with_network(network))
-            .unwrap_err()
-            .to_string();
+        let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));
+        let err = Config::parse(&explicit).unwrap_err().to_string();
         assert!(err.contains("192.168.137.0/24"), "{err}");
         assert!(err.contains("wifi-direct"), "{err}");
-        let explicit = with_network(&format!("method = \"mobile-hotspot\"\n{network}"));
-        assert!(Config::parse(&explicit).is_err());
-        // Wi-Fi Direct takes it, and Mobile Hotspot takes its own subnet and
-        // a narrower range inside it.
+        // Wi-Fi Direct (the default) takes it, and Mobile Hotspot takes its
+        // own subnet and a narrower range inside it.
         assert!(Config::parse(&with_direct_network(network)).is_ok());
+        assert!(Config::parse(&with_network(network)).is_ok());
         let own = "[network]\nsubnet = \"192.168.137.0/24\"\n\
                    dhcp_range_start = \"192.168.137.20\"\n\
                    dhcp_range_end = \"192.168.137.30\"\nlease_hours = 1\n";
-        assert!(Config::parse(&with_network(own)).is_ok());
+        let own = format!("method = \"mobile-hotspot\"\n{own}");
+        assert!(Config::parse(&with_network(&own)).is_ok());
     }
 
     #[test]
@@ -772,7 +773,7 @@ mod tests {
     fn debug_output_shows_the_method_but_not_the_passphrase() {
         let cfg = Config::parse(&with_network("share_from = \"Home\"\n")).unwrap();
         let text = format!("{:?}", cfg.hotspot);
-        assert!(text.contains("MobileHotspot"), "{text}");
+        assert!(text.contains("WifiDirect"), "{text}");
         assert!(text.contains("Home"), "{text}");
         assert!(!text.contains("12345678"), "{text}");
     }

@@ -143,10 +143,12 @@ fn string_at(doc: &DocumentMut, section: &str, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `wifi-direct` selects that method; anything else, or nothing, the default.
+/// `wifi-direct` and `mobile-hotspot` select that method; anything else, or
+/// nothing, the default.
 fn method_of(doc: &DocumentMut) -> HotspotMethod {
     match string_at(doc, "hotspot", "method").as_deref() {
         Some("wifi-direct") => HotspotMethod::WifiDirect,
+        Some("mobile-hotspot") => HotspotMethod::MobileHotspot,
         _ => HotspotMethod::default(),
     }
 }
@@ -344,7 +346,7 @@ block = ["aa:bb:cc:dd:ee:ff"]
         assert_eq!(defaults.ssid, "tetherlink");
         assert_eq!(defaults.passphrase, "");
         assert_eq!(defaults.capture, CaptureMode::Forward);
-        assert_eq!(defaults.method, HotspotMethod::MobileHotspot);
+        assert_eq!(defaults.method, HotspotMethod::WifiDirect);
         assert!(defaults.validate().is_err());
         let own = Settings {
             passphrase: "my-own-passphrase".into(),
@@ -431,6 +433,9 @@ block = ["aa:bb:cc:dd:ee:ff"]
         let loaded = Settings::load(&dir.file()).unwrap();
         assert_eq!(loaded.capture, CaptureMode::Local);
         assert_eq!(loaded.ssid, "tetherlink");
+        assert_eq!(loaded.method, HotspotMethod::WifiDirect);
+        fs::write(dir.file(), "[hotspot]\nmethod = \"mobile-hotspot\"\n").unwrap();
+        let loaded = Settings::load(&dir.file()).unwrap();
         assert_eq!(loaded.method, HotspotMethod::MobileHotspot);
     }
 
