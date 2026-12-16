@@ -300,6 +300,162 @@ pub fn tcp_summary(ip: &Ipv4<'_>) -> Option<TcpSummary> {
     })
 }
 
+/// One line describing any IPv4 packet for the trace log: addresses, IP
+/// header checksum and length, then the TCP fields of [`tcp_summary`], the
+/// UDP ports, length and checksum, or the ICMP type and code. An ICMP error
+/// (destination unreachable, time exceeded, parameter problem, ...) carries
+/// the start of the packet that caused it, exactly as its sender received
+/// it; that embedded packet is decoded too.
+pub fn describe(packet: &[u8]) -> String {
+    let Some(ip) = parse_ipv4(packet) else {
+        return format!("unparsed packet of {} bytes", packet.len());
+    };
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let ip_ok = checksum(&[&packet[..header_len]]) == 0;
+    let head = format!(
+        "{} -> {} ip_len={} ip_csum_ok={ip_ok}{}",
+        ip.src,
+        ip.dst,
+        packet.len(),
+        if ip.fragment { " fragment" } else { "" }
+    );
+    let body = match ip.protocol {
+        PROTO_TCP => match tcp_summary(&ip) {
+            Some(t) => format!(
+                "TCP {}->{} [{}] seq={} ack={} win={} len={} mss={:?} wscale={:?} csum_ok={}",
+                t.src_port,
+                t.dst_port,
+                t.flags,
+                t.seq,
+                t.ack,
+                t.window,
+                t.payload,
+                t.mss,
+                t.window_scale,
+                t.checksum_ok
+            ),
+            None => "TCP (unparsed)".into(),
+        },
+        PROTO_UDP => describe_udp(&ip),
+        PROTO_ICMP => describe_icmp(ip.payload),
+        other => format!("protocol {other}"),
+    };
+    format!("{head} {body}")
+}
+
+fn describe_udp(ip: &Ipv4<'_>) -> String {
+    let d = ip.payload;
+    if ip.fragment || d.len() < UDP_HEADER {
+        return "UDP (fragment or short)".into();
+    }
+    let csum = u16::from_be_bytes([d[6], d[7]]);
+    let csum_ok =
+        csum == 0 || checksum(&[&pseudo_header(ip.src, ip.dst, PROTO_UDP, d.len()), d]) == 0;
+    format!(
+        "UDP {}->{} udp_len={} csum={csum:#06x} csum_ok={csum_ok}",
+        u16::from_be_bytes([d[0], d[1]]),
+        u16::from_be_bytes([d[2], d[3]]),
+        u16::from_be_bytes([d[4], d[5]]),
+    )
+}
+
+fn describe_icmp(m: &[u8]) -> String {
+    if m.len() < ICMP_HEADER {
+        return "ICMP (short)".into();
+    }
+    let (kind, code) = (m[0], m[1]);
+    let name = match kind {
+        0 => "echo reply",
+        3 => "destination unreachable",
+        4 => "source quench",
+        5 => "redirect",
+        8 => "echo request",
+        11 => "time exceeded",
+        12 => "parameter problem",
+        _ => "other",
+    };
+    let csum_ok = checksum(&[m]) == 0;
+    let mut out = format!(
+        "ICMP type={kind} ({name}) code={code} len={} csum_ok={csum_ok}",
+        m.len()
+    );
+    match kind {
+        3 if code == 4 => {
+            let mtu = u16::from_be_bytes([m[6], m[7]]);
+            out.push_str(&format!(" next_hop_mtu={mtu}"));
+        }
+        12 => out.push_str(&format!(" pointer={}", m[4])),
+        _ => {}
+    }
+    if matches!(kind, 3 | 4 | 5 | 11 | 12) {
+        out.push_str(&format!(
+            " | original: {}",
+            describe_embedded(&m[ICMP_HEADER..])
+        ));
+    }
+    out
+}
+
+/// The packet quoted inside an ICMP error: usually cut short, so its lengths
+/// and checksums are reported as found, not checked against what is there.
+fn describe_embedded(p: &[u8]) -> String {
+    if p.len() < IPV4_MIN_HEADER || p[0] >> 4 != 4 {
+        return format!("unparsed ({} bytes)", p.len());
+    }
+    let header_len = usize::from(p[0] & 0x0f) * 4;
+    if header_len < IPV4_MIN_HEADER || header_len > p.len() {
+        return format!("unparsed ({} bytes)", p.len());
+    }
+    let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+    let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
+    let total = u16::from_be_bytes([p[2], p[3]]);
+    let ip_ok = checksum(&[&p[..header_len]]) == 0;
+    let mut out = format!(
+        "{src} -> {dst} proto={} ip_total_len={total} ttl={} id={:#06x} ip_csum_ok={ip_ok} quoted={}",
+        p[9],
+        p[8],
+        u16::from_be_bytes([p[4], p[5]]),
+        p.len()
+    );
+    let t = &p[header_len..];
+    match p[9] {
+        PROTO_TCP if t.len() >= 8 => {
+            out.push_str(&format!(
+                " TCP {}->{} seq={}",
+                u16::from_be_bytes([t[0], t[1]]),
+                u16::from_be_bytes([t[2], t[3]]),
+                u32::from_be_bytes([t[4], t[5], t[6], t[7]])
+            ));
+            if t.len() >= 18 {
+                out.push_str(&format!(
+                    " ack={} flags={:#04x} win={} csum={:#06x}",
+                    u32::from_be_bytes([t[8], t[9], t[10], t[11]]),
+                    t[13],
+                    u16::from_be_bytes([t[14], t[15]]),
+                    u16::from_be_bytes([t[16], t[17]])
+                ));
+            }
+        }
+        PROTO_UDP if t.len() >= UDP_HEADER => {
+            out.push_str(&format!(
+                " UDP {}->{} udp_len={} csum={:#06x}",
+                u16::from_be_bytes([t[0], t[1]]),
+                u16::from_be_bytes([t[2], t[3]]),
+                u16::from_be_bytes([t[4], t[5]]),
+                u16::from_be_bytes([t[6], t[7]])
+            ));
+            let quoted = usize::from(total).saturating_sub(header_len);
+            if t.len() >= quoted && quoted >= UDP_HEADER {
+                let ok =
+                    checksum(&[&pseudo_header(src, dst, PROTO_UDP, quoted), &t[..quoted]]) == 0;
+                out.push_str(&format!(" csum_ok={ok}"));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Recompute the IPv4 header checksum and the TCP/UDP checksum of a captured
 /// packet in place. The capture driver may hand over packets whose checksums
 /// were left for the network card to fill in. Returns false if the packet is
@@ -336,7 +492,9 @@ pub fn fix_checksums(packet: &mut [u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use etherparse::{IcmpEchoHeader, Icmpv4Header, Icmpv4Type, PacketBuilder, SlicedPacket};
+    use etherparse::{
+        IcmpEchoHeader, Icmpv4Header, Icmpv4Type, IpNumber, PacketBuilder, SlicedPacket,
+    };
 
     use super::*;
 
@@ -566,6 +724,43 @@ mod tests {
         out[last] ^= 0x01;
         assert!(!tcp_summary(&parse_ipv4(&out).unwrap()).unwrap().checksum_ok);
         assert!(tcp_summary(&parse_ipv4(&udp_packet(b"x")).unwrap()).is_none());
+    }
+
+    #[test]
+    fn describe_decodes_tcp_udp_and_the_packet_inside_an_icmp_error() {
+        let tcp = describe(&tcp_packet(b"odd"));
+        assert!(tcp.contains("ip_csum_ok=true"), "{tcp}");
+        assert!(tcp.contains("TCP 5000->443 [SYN]"), "{tcp}");
+        assert!(tcp.contains("csum_ok=true"), "{tcp}");
+
+        let udp = udp_packet(b"payload!");
+        assert!(describe(&udp).contains("UDP 5000->53 udp_len=16"));
+
+        // Port unreachable from the client, quoting the whole datagram it got
+        // but with a broken UDP checksum.
+        let mut quoted = udp.clone();
+        quoted[27] ^= 0x01;
+        let mut message = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        message.extend_from_slice(&quoted);
+        let sum = checksum(&[&message]);
+        message[2..4].copy_from_slice(&sum.to_be_bytes());
+        let mut error = Vec::new();
+        PacketBuilder::ipv4(CLIENT.octets(), [198, 51, 100, 7], 64)
+            .write(&mut error, IpNumber::ICMP, &message)
+            .unwrap();
+        let text = describe(&error);
+        assert!(
+            text.contains("ICMP type=3 (destination unreachable) code=3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("csum_ok=true | original: 192.168.137.20 -> 198.51.100.7 proto=17"),
+            "{text}"
+        );
+        assert!(text.contains("UDP 5000->53 udp_len=16"), "{text}");
+        assert!(text.ends_with("csum_ok=false"), "{text}");
+
+        assert_eq!(describe(&[0u8; 3]), "unparsed packet of 3 bytes");
     }
 
     #[test]

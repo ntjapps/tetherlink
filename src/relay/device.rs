@@ -86,15 +86,6 @@ impl AsyncWrite for StackDevice {
         let layer = match packet::parse_ipv4(buf) {
             Some(ip) => {
                 self.shared.clients.record_down(ip.dst, buf.len());
-                if tracing::enabled!(tracing::Level::TRACE) {
-                    if let Some(tcp) = packet::tcp_summary(&ip) {
-                        tracing::trace!(
-                            "to client {}:{} <- {}:{} [{}] seq={} ack={} win={} len={} mss={:?} wscale={:?} csum_ok={} ip_len={}",
-                            ip.dst, tcp.dst_port, ip.src, tcp.src_port, tcp.flags, tcp.seq, tcp.ack,
-                            tcp.window, tcp.payload, tcp.mss, tcp.window_scale, tcp.checksum_ok, buf.len()
-                        );
-                    }
-                }
                 self.shared.rules.reply_layer(ip.src)
             }
             None => Layer::Network,
