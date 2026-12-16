@@ -5,17 +5,18 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 use tokio::{net::TcpStream, time::timeout};
 use tracing::debug;
 
-use crate::egress::{self, Egress};
+use crate::{
+    egress::{self, Egress},
+    upstream::{Failure, Upstream},
+};
 
-/// How long the list of servers is reused before it is read from the system again.
-const REFRESH_AFTER: Duration = Duration::from_secs(30);
 /// How long one server gets to answer a UDP query before the next is tried.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -26,37 +27,35 @@ const REPLY_BUFFER: usize = 65_535;
 const MAX_SERVERS: usize = 6;
 const HEADER_LEN: usize = 12;
 
-type ServerSource = Box<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
-
-/// Forwards DNS queries to the PC's own DNS servers.
+/// Forwards DNS queries to the PC's own DNS servers. The list of servers and
+/// the way out are the upstream's, which keeps both current (a change of
+/// network is picked up there, off the query path).
 pub struct Dns {
-    source: ServerSource,
-    cache: Mutex<Option<(Instant, Arc<[IpAddr]>)>>,
     port: u16,
-    egress: Option<Egress>,
+    upstream: Arc<Upstream>,
 }
 
 impl Dns {
-    /// `source` reads the current list of servers; it is called again every
-    /// 30 seconds or so, so a change of network is picked up.
-    pub fn new(source: impl Fn() -> Vec<IpAddr> + Send + Sync + 'static) -> Self {
+    pub fn new(upstream: Arc<Upstream>) -> Self {
         Self {
-            source: Box::new(source),
-            cache: Mutex::new(None),
             port: DNS_PORT,
-            egress: None,
+            upstream,
         }
-    }
-
-    /// Ask the servers through `egress` (see `egress`).
-    pub fn with_egress(mut self, egress: Option<Egress>) -> Self {
-        self.egress = egress;
-        self
     }
 
     #[cfg(test)]
     pub fn for_test(servers: Vec<IpAddr>, port: u16) -> Self {
-        Self::new(move || servers.clone()).with_port(port)
+        let lookup = crate::upstream::Lookup::Automatic(None);
+        let upstream = Upstream::new(
+            None,
+            crate::upstream::Resolved {
+                dns: Some(servers),
+                ..crate::upstream::Resolved::of(lookup)
+            },
+            crate::upstream::OwnAddrs::default(),
+            Box::new(|| None),
+        );
+        Self::new(upstream).with_port(port)
     }
 
     #[cfg(test)]
@@ -65,22 +64,10 @@ impl Dns {
         self
     }
 
-    /// The servers to ask, in order of preference. An empty read of the system
-    /// configuration keeps the previous list.
+    /// The servers to ask, in order of preference (the last list read, which
+    /// is never empty again once it had servers).
     pub fn servers(&self) -> Arc<[IpAddr]> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((read_at, servers)) = cache.as_ref() {
-            if read_at.elapsed() < REFRESH_AFTER {
-                return servers.clone();
-            }
-        }
-        let fresh: Arc<[IpAddr]> = (self.source)().into();
-        let servers = match cache.as_ref() {
-            Some((_, old)) if fresh.is_empty() => old.clone(),
-            _ => fresh,
-        };
-        *cache = Some((Instant::now(), servers.clone()));
-        servers
+        self.upstream.dns_servers()
     }
 
     /// Forward one UDP query and return the first reply. A reply that does not
@@ -90,18 +77,47 @@ impl Dns {
         if query.len() < HEADER_LEN {
             return None;
         }
-        for &server in self.servers().iter() {
-            match ask(self.egress, SocketAddr::new(server, self.port), query).await {
-                Ok(reply) if reply.len() <= max_reply => return Some(reply),
-                Ok(_) => return truncated_reply(query),
-                Err(e) => debug!(%server, "DNS server did not answer: {e}"),
+        let egress = match self.upstream.egress() {
+            Ok(egress) => egress,
+            Err(e) => {
+                self.upstream.note_failure(Failure::Dns, &e);
+                return None;
+            }
+        };
+        let servers = self.servers();
+        let mut last = io::Error::other("no DNS servers are known");
+        for &server in servers.iter() {
+            match ask(egress, SocketAddr::new(server, self.port), query).await {
+                Ok(reply) => {
+                    self.upstream.note_ok();
+                    return if reply.len() <= max_reply {
+                        Some(reply)
+                    } else {
+                        truncated_reply(query)
+                    };
+                }
+                Err(e) => {
+                    debug!(%server, "DNS server did not answer: {e}");
+                    last = e;
+                }
             }
         }
+        self.failed(&last);
         None
     }
 
     /// Open a TCP connection to the first DNS server that accepts one.
     pub async fn connect_tcp(&self) -> io::Result<TcpStream> {
+        let result = self.connect_tcp_inner().await;
+        match &result {
+            Ok(_) => self.upstream.note_ok(),
+            Err(e) => self.failed(e),
+        }
+        result
+    }
+
+    async fn connect_tcp_inner(&self) -> io::Result<TcpStream> {
+        let egress = self.upstream.egress()?;
         let servers = self.servers();
         if servers.is_empty() {
             return Err(io::Error::other("no DNS servers are configured on this PC"));
@@ -109,13 +125,20 @@ impl Dns {
         let mut last = io::Error::other("no DNS server reachable");
         for &server in servers.iter() {
             let addr = SocketAddr::new(server, self.port);
-            match egress::connect_tcp(self.egress, addr, TCP_CONNECT_TIMEOUT).await {
+            match egress::connect_tcp(egress, addr, TCP_CONNECT_TIMEOUT).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last = e,
             }
             debug!(%server, "could not connect to DNS server: {last}");
         }
         Err(last)
+    }
+
+    /// No server could be used: count it, and have the upstream read the
+    /// system (route and server list) again soon.
+    fn failed(&self, error: &io::Error) {
+        self.upstream.note_failure(Failure::Dns, error);
+        self.upstream.request_refresh();
     }
 }
 
@@ -247,6 +270,19 @@ pub fn system_servers(
     }
 }
 
+/// The interface Windows' default route uses (None off Windows, or when it
+/// cannot be told).
+pub fn default_route_if() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win::default_route_interface()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -353,7 +389,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use tokio::net::UdpSocket;
 
@@ -433,25 +469,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn server_list_is_cached_and_an_empty_read_keeps_the_old_list() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counter = reads.clone();
-        let dns = Dns::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            vec![v4(192, 0, 2, 53)]
-        });
-        assert_eq!(&*dns.servers(), &[v4(192, 0, 2, 53)]);
-        assert_eq!(&*dns.servers(), &[v4(192, 0, 2, 53)]);
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    fn upstream_of(lookup: crate::upstream::Lookup) -> Arc<Upstream> {
+        Upstream::new(
+            Some("Home".into()),
+            crate::upstream::Resolved {
+                dns: Some(vec![v4(127, 0, 0, 1)]),
+                ..crate::upstream::Resolved::of(lookup)
+            },
+            crate::upstream::OwnAddrs::default(),
+            Box::new(|| None),
+        )
+    }
 
-        // Force a refresh that finds nothing.
-        let empty = Dns::new(Vec::new);
-        *empty.cache.lock().unwrap() = Some((
-            Instant::now() - REFRESH_AFTER - Duration::from_secs(1),
-            vec![v4(2, 2, 2, 2)].into(),
-        ));
-        assert_eq!(&*empty.servers(), &[v4(2, 2, 2, 2)]);
+    #[tokio::test]
+    async fn no_answer_from_any_server_is_counted() {
+        // A UDP port nobody listens on: the loopback answers with a refusal.
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        drop(silent);
+        let up = upstream_of(crate::upstream::Lookup::Automatic(None));
+        let dns = Dns::new(up.clone()).with_port(port);
+        assert!(dns
+            .forward_udp(&query(&["a", "b"], 1), 1472)
+            .await
+            .is_none());
+        assert_eq!(up.failures.dns.get(), 1);
+        assert!(dns.connect_tcp().await.is_err());
+        assert_eq!(up.failures.dns.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_shared_connection_fails_dns_fast_and_is_counted() {
+        let up = upstream_of(crate::upstream::Lookup::Unavailable("down".into()));
+        let dns = Dns::new(up.clone());
+        assert!(dns.forward_udp(&query(&["a"], 2), 1472).await.is_none());
+        assert!(dns.connect_tcp().await.is_err());
+        assert_eq!(up.failures.unavailable.get(), 2);
+    }
+
+    #[test]
+    fn servers_come_from_the_upstreams_cached_list() {
+        let up = upstream_of(crate::upstream::Lookup::Automatic(None));
+        let dns = Dns::new(up.clone());
+        assert_eq!(&*dns.servers(), &[v4(127, 0, 0, 1)]);
+        up.apply(crate::upstream::Resolved {
+            dns: Some(vec![v4(9, 9, 9, 9)]),
+            ..crate::upstream::Resolved::of(crate::upstream::Lookup::Automatic(None))
+        });
+        assert_eq!(&*dns.servers(), &[v4(9, 9, 9, 9)]);
     }
 
     fn query(name: &[&str], id: u16) -> Vec<u8> {
@@ -529,7 +594,7 @@ mod tests {
     #[tokio::test]
     async fn forwards_the_raw_query_and_returns_the_raw_reply() {
         let port = udp_server(|q| Some(answer(q, 3))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let q = query(&["example", "org"], 77);
         let reply = dns.forward_udp(&q, 1472).await.unwrap();
         assert_eq!(reply, answer(&q, 3));
@@ -538,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_reply_becomes_a_truncated_answer() {
         let port = udp_server(|q| Some(answer(q, 1600))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let q = query(&["big", "test"], 5);
         let reply = dns.forward_udp(&q, 1472).await.unwrap();
         assert_eq!(reply[2] & 0x02, 0x02);
@@ -550,7 +615,7 @@ mod tests {
         // The same port is used for every server address, so the first server
         // is a loopback address nothing answers on and the second one works.
         let port = udp_server(|q| Some(answer(q, 0))).await;
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 2), v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 2), v4(127, 0, 0, 1)], port);
         let q = query(&["a", "b"], 9);
         let started = Instant::now();
         let reply = dns.forward_udp(&q, 1472).await;
@@ -560,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_servers_or_garbage_gives_no_answer() {
-        let dns = Dns::new(Vec::new);
+        let dns = Dns::for_test(Vec::new(), DNS_PORT);
         assert!(dns.forward_udp(&query(&["a"], 1), 1472).await.is_none());
         assert!(dns.forward_udp(&[1, 2, 3], 1472).await.is_none());
         assert!(dns.connect_tcp().await.is_err());
@@ -572,7 +637,7 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let dns = Dns::new(|| vec![v4(127, 0, 0, 1)]).with_port(port);
+        let dns = Dns::for_test(vec![v4(127, 0, 0, 1)], port);
         let (stream, accepted) = tokio::join!(dns.connect_tcp(), listener.accept());
         assert!(stream.is_ok());
         assert!(accepted.is_ok());
