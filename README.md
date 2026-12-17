@@ -45,7 +45,10 @@ capture; tetherlink takes every one of them and Windows forwards nothing.
 tetherlink is the only thing that delivers packets to the devices: every
 packet toward a device that tetherlink did not send itself (a reply that
 Windows forwards or answers on its own) is captured and dropped, so a device
-never sees a second, conflicting copy of an answer.
+never sees a second, conflicting copy of an answer. The same goes for the
+other direction when Internet Connection Sharing is on (see
+[Hotspot method](#hotspot-method)): its copies of the devices' packets are
+kept from leaving the PC (the [egress guard](#egress-guard)).
 
 - DHCP: requests are captured before Windows sees them and answered by
   tetherlink (see `dhcp.mode`).
@@ -158,7 +161,16 @@ tetherlink therefore captures every packet toward the devices and drops each
 one that it did not send itself (the `dropped_foreign_reply` counter, and a
 note in the log at Info level the first time), so tetherlink is the only
 router in effect. Packets toward the devices on UDP ports 67 and 68 are left
-alone when `dhcp.mode = "windows"`. Be aware of the following with
+alone when `dhcp.mode = "windows"`.
+
+Dropping those answers is not enough on its own: ICS's NAT also still receives
+a copy of every packet a device sends (capturing a packet does not hide it
+from ICS) and sends that copy to the internet next to the one tetherlink
+relays. A server then sees each connection from two source ports on the PC's
+address and answers both, which kills QUIC/HTTP3 (apps such as Instagram and
+Threads fail to load) and wastes data on everything else. The
+[egress guard](#egress-guard) keeps those copies from leaving the PC. Be aware
+of the following with
 `"mobile-hotspot"`:
 
 - tetherlink sets the Mobile Hotspot's network name and password. They are
@@ -253,6 +265,37 @@ If the PC is also connected to Wi-Fi, the hotspot shares that radio and runs
 on the same band and channel; devices that only support 2.4 GHz cannot join a
 5 GHz hotspot.
 
+### Egress guard
+
+`capture.block_ics_copies` (default `true`, `capture.mode = "forward"` only)
+turns on the egress guard. While Windows' Internet Connection Sharing is on
+(`hotspot.method = "mobile-hotspot"`), its NAT sends a translated copy of
+every packet a device sends toward the internet, next to the connection
+tetherlink makes from the PC. Those copies have the PC's address as source
+and keep the device's IP TTL (64 for phones, at most one less after
+forwarding), while the packets of the PC's own sockets, tetherlink's included,
+leave with the PC's default TTL (normally 128).
+
+The guard therefore also captures outbound TCP and UDP packets (not
+multicast or broadcast) with neither address in the hotspot subnet and a TTL
+other than the PC's default. For each one tetherlink checks whether a device
+sent a packet to the same protocol, address and port in the last 10 seconds:
+if so, it is ICS's copy and is dropped; if not (another virtual machine's
+traffic, an app that sets its own TTL), it is put back on its way unchanged,
+with the WinDivert address it was captured with. Such a packet is only lost
+when the capture queue overflows. The `relay stats` line shows
+`egress guard: dropped_ics_copy=N (forward=F network=W) egress_passed=P`: copies
+dropped, by the capture layer that caught them, and other packets put back. Set
+the log level to Trace to see each of them. Set `block_ics_copies = false` to
+capture exactly what is described above without the guard.
+
+Limitations: a device whose packets still carry the same TTL as the PC's
+default after being forwarded is not covered (its ICS copy cannot be told
+from the PC's own traffic by TTL and is not captured). The guard is a
+workaround for ICS: with `hotspot.method = "wifi-direct"` ICS is off, there are
+no copies, and everything the guard captures is put back unchanged (set
+`block_ics_copies = false` to avoid even that).
+
 ### Limitations
 
 - A TCP connection that cannot be made is shown to the device as a connection
@@ -282,6 +325,16 @@ has more than one connection (Wi-Fi and Ethernet, a VPN), choose the
 [shared connection](#shared-connection) so all traffic leaves through the same
 one: sites that see a device's requests arrive from changing addresses tend to
 ask it to verify again.
+
+If apps that use QUIC/HTTP3 (Instagram, Threads, YouTube) fail to load while
+plain web pages work, or the log at Trace level shows servers answering a
+device through ICS (`dropped foreign reply` for nearly every flow), check the
+`egress guard:` line of the `relay stats`: `dropped_ics_copy` should be
+growing with the traffic. If it stays 0 while `dropped_foreign_reply` grows,
+the copies were not caught: check that `capture.block_ics_copies` is not
+`false`, that `capture.mode` is `"forward"`, and send the log with an issue
+(the device's TTL may equal the PC's default, see
+[Egress guard](#egress-guard)).
 
 If devices lose the internet after the PC's own connection changed (Wi-Fi
 reconnect, roaming, wake from sleep, a new network), nothing needs doing:

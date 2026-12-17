@@ -7,8 +7,11 @@
 //! Mobile Hotspot with the configured name and passphrase and then do what it
 //! always does: answer DHCP and relay the clients' traffic itself. Mobile
 //! Hotspot turns on Windows' Internet Connection Sharing for the hotspot
-//! adapter; tetherlink captures the clients' packets before ICS sees them, so
-//! ICS's addressing and NAT never get a say.
+//! adapter. Capturing the clients' packets does not hide them from ICS: its
+//! NAT still gets a copy of each one and sends it upstream next to the packet
+//! tetherlink relays, and answers that come back through ICS are dropped as
+//! foreign replies. The "egress guard" (`capture.block_ics_copies`, see
+//! `relay::ics`) catches those upstream copies on their way out of the PC.
 //!
 //! The pieces that decide something are plain functions over small types
 //! (which connection to share from, what a failure status means); the

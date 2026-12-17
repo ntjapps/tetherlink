@@ -6,6 +6,11 @@
 //! alone so that the packets Windows would forward reach the capture (see
 //! `forwarding`); the relay takes every one of them.
 //!
+//! With `capture.block_ics_copies` (the egress guard) the capture also takes the
+//! packets that leave this PC without being a client's or the PC's own, which is
+//! where Internet Connection Sharing's NAT sends its copy of every client packet
+//! (see `ics`): the copies are dropped, anything else is put back unchanged.
+//!
 //! Captured packets pass `classify` first: DHCP goes to tetherlink's DHCP
 //! server (replies are built here and injected), everything the relay serves
 //! goes to the stack, the rest is dropped. The stack yields TCP streams, UDP
@@ -25,6 +30,7 @@
 mod classify;
 mod device;
 mod flows;
+mod ics;
 mod reassembly;
 mod stats;
 mod udp;
@@ -112,6 +118,8 @@ pub struct RelayConfig {
     pub subnet: Subnet,
     pub dhcp: DhcpMode,
     pub capture: CaptureMode,
+    /// The egress guard is on: see `Rules::egress_guard`.
+    pub egress_guard: bool,
     pub udp_idle: Duration,
     /// The connection the relayed traffic leaves through (kept current while
     /// the relay runs), and with it the addresses of this PC's own network
@@ -166,6 +174,8 @@ pub struct Relay {
     to_stack: mpsc::Sender<Vec<u8>>,
     udp: Mappings,
     fragments: Reassembler,
+    /// Destinations the clients sent to just now, to recognise ICS's copies.
+    ics: ics::Registry,
     tasks: JoinSet<()>,
     stack: IpStack,
     shared: Arc<Shared>,
@@ -206,6 +216,7 @@ impl Relay {
                 dhcp: config.dhcp,
                 capture: config.capture,
                 own: config.upstream.own_addrs(),
+                egress_guard: config.egress_guard,
             },
             udp_idle: config.udp_idle,
             pings: Arc::new(Semaphore::new(MAX_PINGS)),
@@ -237,6 +248,7 @@ impl Relay {
             to_stack,
             udp: Mappings::default(),
             fragments: Reassembler::default(),
+            ics: ics::Registry::default(),
             tasks,
             stack: IpStack::new(stack_config, device),
             shared,
@@ -303,11 +315,22 @@ impl Relay {
         engine: &mut Engine,
         lease_path: &Path,
     ) -> Result<()> {
-        let Captured { layer, mut packet } = captured;
+        let Captured {
+            layer,
+            mut packet,
+            address,
+        } = captured;
         let shared = self.shared.clone();
         shared.counters.captured.bump();
         if layer == Layer::Forward {
             shared.counters.captured_forward.bump();
+        }
+        // Before the packet goes anywhere: Internet Connection Sharing's copy
+        // of it follows at once, and shows up as an egress packet to the same
+        // destination. Packets the relay is about to drop count too, since ICS
+        // sends them upstream regardless.
+        if shared.rules.egress_guard {
+            self.note_client_destination(&packet);
         }
         // Fragments are put back together first; the whole datagram then goes
         // through the same rules as any other packet.
@@ -377,6 +400,7 @@ impl Relay {
                 debug!(?src, ?dst, ?reason, ?layer, "dropped a captured packet");
                 Ok(())
             }
+            Action::Egress => self.on_egress(layer, packet, address).await,
             Action::Udp => {
                 self.on_udp(&packet);
                 Ok(())
@@ -398,6 +422,59 @@ impl Relay {
                     .map_err(|_| anyhow!("the user-space network stack stopped"))
             }
         }
+    }
+
+    /// Remember where a client packet is going, see [`ics::Registry`].
+    fn note_client_destination(&mut self, packet: &[u8]) {
+        let Some(ip) = packet::parse_ipv4(packet) else {
+            return;
+        };
+        let rules = &self.shared.rules;
+        // A multicast or broadcast destination is never forwarded upstream,
+        // and the guard's filters do not capture it.
+        if !rules.is_client(ip.src) || rules.subnet.contains(ip.dst) || ip.dst.octets()[0] >= 224 {
+            return;
+        }
+        if let Some(key) = ics::flow_key(packet) {
+            self.ics.record(key, std::time::Instant::now());
+        }
+    }
+
+    /// A packet on its way out of this PC that is neither a client's nor the
+    /// PC's own (see `Action::Egress`). Internet Connection Sharing's copy of a
+    /// client packet is dropped; anything else (another VM's NATed traffic, an
+    /// app with its own TTL, ...) is put back where it was going, unchanged and
+    /// with the address it was captured with.
+    async fn on_egress(
+        &mut self,
+        layer: Layer,
+        packet: Vec<u8>,
+        address: Option<divert::RawAddress>,
+    ) -> Result<()> {
+        let counters = &self.shared.counters;
+        let is_copy = ics::flow_key(&packet)
+            .is_some_and(|key| self.ics.is_live(&key, std::time::Instant::now()));
+        if is_copy {
+            counters.dropped_ics_copy(layer).bump();
+            tracing::trace!(
+                "dropped ICS copy ({}) {}",
+                format!("{layer:?}").to_lowercase(),
+                packet::describe(&packet)
+            );
+            return Ok(());
+        }
+        counters.egress_passed.bump();
+        tracing::trace!(
+            "egress passed on ({}) {}",
+            format!("{layer:?}").to_lowercase(),
+            packet::describe(&packet)
+        );
+        // Waits for room rather than dropping: only the capture queue may lose
+        // a packet that is not ours to drop.
+        self.inject
+            .send(Outgoing::pass_through(layer, packet, address))
+            .await
+            .map_err(|_| anyhow!("packet injection stopped"))
     }
 
     /// Answer a DHCP message with the DHCP server and inject the reply as
@@ -429,10 +506,7 @@ impl Relay {
                     );
                     debug!(len = reply_packet.len(), "injecting a DHCP reply");
                     self.inject
-                        .send(Outgoing {
-                            layer: Layer::Network,
-                            packet: reply_packet,
-                        })
+                        .send(Outgoing::new(Layer::Network, reply_packet))
                         .await
                         .map_err(|_| anyhow!("packet injection stopped"))?;
                 }
@@ -649,6 +723,7 @@ impl Relay {
             debug!(forgotten, "forgot clients that went silent");
         }
         self.fragments.expire(std::time::Instant::now());
+        self.ics.prune(std::time::Instant::now());
         let health = &mut self.health;
         if !health.warned_no_remote_traffic
             && !health.saw_remote_traffic
@@ -687,6 +762,9 @@ impl Relay {
             s.flows.total(),
             self.udp.len(),
         );
+        if s.rules.egress_guard {
+            info!("  {}", s.counters.egress_guard_summary());
+        }
         if let Some(losses) = s.counters.losses() {
             info!("  details: {losses}");
         }
@@ -736,6 +814,8 @@ mod tests {
     struct CaptureTx {
         tx: mpsc::Sender<Captured>,
         layer: Layer,
+        /// The WinDivert address every packet is tagged with.
+        address: Option<divert::RawAddress>,
     }
 
     impl CaptureTx {
@@ -744,6 +824,7 @@ mod tests {
             Self {
                 tx: self.tx.clone(),
                 layer,
+                address: self.address,
             }
         }
 
@@ -752,6 +833,7 @@ mod tests {
                 .send(Captured {
                     layer: self.layer,
                     packet,
+                    address: self.address,
                 })
                 .await
         }
@@ -781,6 +863,16 @@ mod tests {
         mode: CaptureMode,
         upstream: Arc<Upstream>,
     ) -> Fixture {
+        fixture_guard(dns, dhcp, mode, upstream, false)
+    }
+
+    fn fixture_guard(
+        dns: Dns,
+        dhcp: DhcpMode,
+        mode: CaptureMode,
+        upstream: Arc<Upstream>,
+        egress_guard: bool,
+    ) -> Fixture {
         let subnet = Subnet::parse("192.168.137.0/24").unwrap();
         let (capture, rx) = mpsc::channel(64);
         let (tx, injected) = mpsc::channel(64);
@@ -798,6 +890,7 @@ mod tests {
                 subnet,
                 dhcp,
                 capture: mode,
+                egress_guard,
                 udp_idle: Duration::from_secs(30),
                 upstream,
             },
@@ -828,6 +921,7 @@ mod tests {
             capture: CaptureTx {
                 tx: capture,
                 layer: Layer::Network,
+                address: None,
             },
             injected,
             io,
@@ -1523,6 +1617,167 @@ mod tests {
             1
         );
         assert_eq!(counters.tcp_flows.get(), 0);
+        cleanup(&f);
+    }
+
+    fn udp_packet(src: [u8; 4], dst: [u8; 4], ttl: u8, dst_port: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        PacketBuilder::ipv4(src, dst, ttl)
+            .udp(40099, dst_port)
+            .write(&mut out, b"quic")
+            .unwrap();
+        out
+    }
+
+    const UNLEASED_CLIENT: [u8; 4] = [192, 168, 137, 99];
+    const PC_UPSTREAM: [u8; 4] = [192, 168, 1, 50];
+    const SERVER: [u8; 4] = [57, 144, 192, 192];
+
+    #[tokio::test]
+    async fn the_egress_guard_drops_ics_copies_of_client_packets_on_both_layers() {
+        let mut f = fixture_guard(
+            no_dns(),
+            DhcpMode::Tetherlink,
+            CaptureMode::Forward,
+            Upstream::fixed(None),
+            true,
+        );
+        let forward = f.capture.on(Layer::Forward);
+        let network = f.capture.on(Layer::Network);
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            // The client's packet (dropped here for lack of a lease, which ICS does
+            // not care about), then ICS's translated copies: the PC's address as
+            // the source, the client's TTL.
+            forward
+                .send(udp_packet(UNLEASED_CLIENT, SERVER, 64, 443))
+                .await
+                .unwrap();
+            forward
+                .send(udp_packet(PC_UPSTREAM, SERVER, 63, 443))
+                .await
+                .unwrap();
+            network
+                .send(udp_packet(PC_UPSTREAM, SERVER, 63, 443))
+                .await
+                .unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence, "nothing may be injected for a dropped copy");
+        let relay = &f.relay;
+        let counters = &relay.shared.counters;
+        assert_eq!(counters.dropped_ics_copy(Layer::Forward).get(), 1);
+        assert_eq!(counters.dropped_ics_copy(Layer::Network).get(), 1);
+        assert_eq!(counters.egress_passed.get(), 0);
+        assert_eq!(counters.dropped(classify::Reason::NotLeased).get(), 1);
+        assert_eq!(counters.dropped(classify::Reason::BadSource).get(), 0);
+        // The copies are not a client's packets.
+        assert_eq!(relay.shared.clients.snapshot().len(), 1);
+        assert!(counters
+            .egress_guard_summary()
+            .contains("dropped_ics_copy=2 (forward=1 network=1) egress_passed=0"));
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn other_egress_is_put_back_unchanged_with_its_own_address() {
+        let mut f = fixture_guard(
+            no_dns(),
+            DhcpMode::Tetherlink,
+            CaptureMode::Forward,
+            Upstream::fixed(None),
+            true,
+        );
+        let mut address = [0u8; 80];
+        for (i, byte) in address.iter_mut().enumerate() {
+            *byte = i as u8 + 1;
+        }
+        let tagged = |layer| CaptureTx {
+            address: Some(divert::RawAddress(address)),
+            ..f.capture.on(layer)
+        };
+        let (forward, network) = (tagged(Layer::Forward), tagged(Layer::Network));
+        // A client sent to the server, but the VM's packet goes elsewhere (and a
+        // packet to the same host on another port is not a copy either).
+        let client = udp_packet(UNLEASED_CLIENT, SERVER, 64, 443);
+        let vm = udp_packet([172, 20, 0, 5], [198, 51, 100, 7], 63, 443);
+        let other_port = udp_packet(PC_UPSTREAM, SERVER, 63, 8443);
+        let injected = &mut f.injected;
+        let (a, b, c) = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            f.capture.send(client).await.unwrap();
+            forward.send(vm.clone()).await.unwrap();
+            network.send(other_port.clone()).await.unwrap();
+            (
+                recv_out(injected).await,
+                recv_out(injected).await,
+                timeout(Duration::from_millis(200), injected.recv())
+                    .await
+                    .is_err(),
+            )
+        })
+        .await;
+        assert!(c, "nothing else is injected");
+        assert_eq!(a.layer, Layer::Forward);
+        assert_eq!(a.packet, vm, "bytes unchanged, checksums included");
+        assert_eq!(a.address, Some(divert::RawAddress(address)));
+        assert_eq!(b.layer, Layer::Network);
+        assert_eq!(b.packet, other_port);
+        assert_eq!(b.address, Some(divert::RawAddress(address)));
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.egress_passed.get(), 2);
+        assert_eq!(counters.dropped_ics_copy(Layer::Forward).get(), 0);
+        assert_eq!(counters.dropped_ics_copy(Layer::Network).get(), 0);
+        // Not a client's packets nor a foreign reply.
+        assert_eq!(f.relay.shared.clients.snapshot().len(), 1);
+        assert_eq!(counters.dropped(classify::Reason::ForeignReply).get(), 0);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn egress_with_no_client_packet_before_it_is_passed_on() {
+        let mut f = fixture_guard(
+            no_dns(),
+            DhcpMode::Windows,
+            CaptureMode::Forward,
+            Upstream::fixed(None),
+            true,
+        );
+        // Nothing was sent by a client, so this is not a copy of anything.
+        let forward = f.capture.on(Layer::Forward);
+        let copy = udp_packet(PC_UPSTREAM, SERVER, 63, 443);
+        let injected = &mut f.injected;
+        let passed = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            forward.send(copy.clone()).await.unwrap();
+            recv_out(injected).await
+        })
+        .await;
+        assert_eq!(passed.packet, copy, "no client packet came first");
+        assert_eq!(f.relay.shared.counters.egress_passed.get(), 1);
+        cleanup(&f);
+    }
+
+    #[tokio::test]
+    async fn without_the_guard_an_egress_packet_is_a_bad_source() {
+        let mut f = fixture_with(no_dns(), DhcpMode::Tetherlink, CaptureMode::Forward);
+        let forward = f.capture.on(Layer::Forward);
+        let injected = &mut f.injected;
+        let silence = drive_with(&mut f.relay, &mut f.engine, &f.lease_path, async {
+            forward
+                .send(udp_packet(PC_UPSTREAM, SERVER, 63, 443))
+                .await
+                .unwrap();
+            timeout(Duration::from_millis(300), injected.recv())
+                .await
+                .is_err()
+        })
+        .await;
+        assert!(silence);
+        let counters = &f.relay.shared.counters;
+        assert_eq!(counters.dropped(classify::Reason::BadSource).get(), 1);
+        assert_eq!(counters.egress_passed.get(), 0);
         cleanup(&f);
     }
 }

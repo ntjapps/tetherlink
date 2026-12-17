@@ -235,11 +235,33 @@ impl CaptureMode {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
     #[serde(default)]
     pub mode: CaptureMode,
+    /// Keep the copies of the clients' packets that Internet Connection
+    /// Sharing's NAT sends upstream next to tetherlink's own from leaving the
+    /// PC (the "egress guard"; on by default). Only meaningful with
+    /// `mode = "forward"`.
+    #[serde(default = "default_true")]
+    pub block_ics_copies: bool,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::default(),
+            block_ics_copies: true,
+        }
+    }
+}
+
+impl Capture {
+    /// Whether the egress guard runs: it has to see the forward layer.
+    pub fn ics_guard(&self) -> bool {
+        self.block_ics_copies && self.mode == CaptureMode::Forward
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -543,6 +565,29 @@ mod tests {
         assert_eq!(cfg.capture.mode, CaptureMode::Forward);
         assert!(Config::parse(&with_network("[capture]\nmode = \"other\"\n")).is_err());
         assert!(Config::parse(&with_network("[capture]\nbogus = 1\n")).is_err());
+    }
+
+    #[test]
+    fn the_egress_guard_is_on_by_default_and_follows_the_capture_mode() {
+        let cfg = Config::parse(&with_network("")).unwrap();
+        assert!(cfg.capture.block_ics_copies);
+        assert!(cfg.capture.ics_guard());
+        let cfg = Config::parse(&with_network("[capture]\nmode = \"forward\"\n")).unwrap();
+        assert!(
+            cfg.capture.block_ics_copies,
+            "the default holds inside [capture]"
+        );
+        let cfg = Config::parse(&with_network("[capture]\nblock_ics_copies = false\n")).unwrap();
+        assert!(!cfg.capture.block_ics_copies);
+        assert!(!cfg.capture.ics_guard());
+        // Local mode never sees the forward layer, so there is nothing to guard.
+        let cfg = Config::parse(&with_network("[capture]\nmode = \"local\"\n")).unwrap();
+        assert!(cfg.capture.block_ics_copies);
+        assert!(!cfg.capture.ics_guard());
+        assert!(Config::parse(&with_network("[capture]\nblock_ics_copies = \"no\"\n")).is_err());
+        let example = Config::parse(&example_with_own_passphrase()).unwrap();
+        assert!(example.capture.ics_guard());
+        assert!(include_str!("../config.example.toml").contains("block_ics_copies"));
     }
 
     #[test]

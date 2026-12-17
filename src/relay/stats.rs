@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::classify::Reason;
-use crate::upstream::Failures;
+use crate::{divert::Layer, upstream::Failures};
 
 #[derive(Debug, Default)]
 pub struct Counter(AtomicU64);
@@ -55,6 +55,13 @@ pub struct Counters {
     /// Fragments taken, and datagrams put back together from them.
     pub fragments: Counter,
     pub reassembled: Counter,
+    /// Egress guard: copies of client packets that Internet Connection Sharing
+    /// sent upstream, dropped; by the layer they were captured on.
+    pub dropped_ics_copy_forward: Counter,
+    pub dropped_ics_copy_network: Counter,
+    /// Egress guard: captured packets that were not such copies and were put
+    /// back unchanged.
+    pub egress_passed: Counter,
     /// What failed on the way to the upstream connection (shared with it).
     pub upstream: Arc<Failures>,
     drop_malformed: Counter,
@@ -87,6 +94,28 @@ impl Counters {
             Reason::BlockedDestination => &self.drop_blocked,
             Reason::Protocol => &self.drop_protocol,
         }
+    }
+
+    /// The counter of ICS copies dropped on `layer`.
+    pub fn dropped_ics_copy(&self, layer: Layer) -> &Counter {
+        match layer {
+            Layer::Forward => &self.dropped_ics_copy_forward,
+            Layer::Network => &self.dropped_ics_copy_network,
+        }
+    }
+
+    /// The egress guard's counters for the periodic info line.
+    pub fn egress_guard_summary(&self) -> String {
+        let (forward, network) = (
+            self.dropped_ics_copy_forward.get(),
+            self.dropped_ics_copy_network.get(),
+        );
+        format!(
+            "egress guard: dropped_ics_copy={} (forward={forward} network={network}) \
+             egress_passed={}",
+            forward + network,
+            self.egress_passed.get()
+        )
     }
 
     pub fn dropped_total(&self) -> u64 {
@@ -140,7 +169,8 @@ impl Counters {
             "captured={} captured_forward={} dhcp={} tcp_flows={} udp_flows={} dns_udp={} dns_tcp={} icmp={} \
              tcp_connect_failed={} flow_limit={} udp_fragmented={} udp_filtered={} \
              udp_queue_full={} udp_send_failed={} fragments={} reassembled={} \
-             connect_timeout={} udp_open_failed={} dns_failed={} upstream_not_connected={} | dropped: malformed={} \
+             connect_timeout={} udp_open_failed={} dns_failed={} upstream_not_connected={} \
+             dropped_ics_copy_forward={} dropped_ics_copy_network={} egress_passed={} | dropped: malformed={} \
              fragment={} oversize={} source={} foreign_reply={} not_leased={} blocked_destination={} protocol={}",
             self.captured.get(),
             self.captured_forward.get(),
@@ -162,6 +192,9 @@ impl Counters {
             self.upstream.udp_open.get(),
             self.upstream.dns.get(),
             self.upstream.unavailable.get(),
+            self.dropped_ics_copy_forward.get(),
+            self.dropped_ics_copy_network.get(),
+            self.egress_passed.get(),
             self.drop_malformed.get(),
             self.drop_fragment.get(),
             self.drop_oversize.get(),
@@ -427,6 +460,28 @@ mod tests {
         assert!(text.contains("not_leased=2"), "{text}");
         assert!(text.contains("fragment=1"), "{text}");
         assert!(text.contains("foreign_reply=1"), "{text}");
+    }
+
+    #[test]
+    fn ics_copies_are_counted_by_layer_and_shown_with_the_passed_egress() {
+        let counters = Counters::default();
+        counters.dropped_ics_copy(Layer::Forward).bump();
+        counters.dropped_ics_copy(Layer::Forward).bump();
+        counters.dropped_ics_copy(Layer::Network).bump();
+        counters.egress_passed.bump();
+        assert_eq!(counters.dropped_ics_copy_forward.get(), 2);
+        assert_eq!(counters.dropped_ics_copy_network.get(), 1);
+        assert_eq!(
+            counters.egress_guard_summary(),
+            "egress guard: dropped_ics_copy=3 (forward=2 network=1) egress_passed=1"
+        );
+        let text = counters.breakdown();
+        assert!(text.contains("dropped_ics_copy_forward=2"), "{text}");
+        assert!(text.contains("dropped_ics_copy_network=1"), "{text}");
+        assert!(text.contains("egress_passed=1"), "{text}");
+        // Not drops by a classify reason, so not in the totals nor the losses.
+        assert_eq!(counters.dropped_total(), 0);
+        assert_eq!(counters.losses(), None);
     }
 
     #[test]

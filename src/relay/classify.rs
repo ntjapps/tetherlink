@@ -54,6 +54,12 @@ pub enum Action {
     /// does not go through the stack and so is not limited to one packet.
     Udp,
     Drop(Reason),
+    /// A TCP or UDP packet that is neither from nor to the hotspot's subnet:
+    /// something on its way out of this PC that the egress guard captured, not
+    /// a client's packet. Whether it is Internet Connection Sharing's copy of a
+    /// client packet (to be dropped) or other traffic (to be put back as it was)
+    /// depends on what the clients sent just before, which the relay knows.
+    Egress,
 }
 
 pub struct Rules {
@@ -64,6 +70,10 @@ pub struct Rules {
     pub capture: CaptureMode,
     /// Addresses of this PC's own other interfaces (kept current).
     pub own: OwnAddrs,
+    /// The egress guard is on (`capture.block_ics_copies`): packets with
+    /// neither address in the subnet are captured and judged, see
+    /// [`Action::Egress`]. Off, they are a bad source, as they always were.
+    pub egress_guard: bool,
 }
 
 impl Rules {
@@ -75,7 +85,7 @@ impl Rules {
 
     /// Whether `ip` is the address of a hotspot client: in the subnet and not
     /// the PC's own hotspot address.
-    fn is_client(&self, ip: Ipv4Addr) -> bool {
+    pub fn is_client(&self, ip: Ipv4Addr) -> bool {
         self.subnet.contains(ip) && ip != self.gateway
     }
 
@@ -115,6 +125,16 @@ impl Rules {
             && packet::dst_port(ip.payload) == Some(DHCP_SERVER_PORT);
         if self.subnet.contains(ip.dst) && !self.is_client(ip.src) && !dhcp_request {
             return Action::Drop(Reason::ForeignReply);
+        }
+        // On its way out of this PC: neither from nor to the hotspot (a client's
+        // packet has its source in the subnet, and anything addressed to the
+        // subnet was handled above). Only the guard's filters capture these.
+        if self.egress_guard
+            && !self.subnet.contains(ip.src)
+            && matches!(ip.protocol, PROTO_TCP | PROTO_UDP)
+            && !dhcp_request
+        {
+            return Action::Egress;
         }
         if ip.fragment {
             return Action::Drop(Reason::Fragment);
@@ -211,6 +231,15 @@ mod tests {
             own: OwnAddrs::new(std::collections::HashSet::from([Ipv4Addr::new(
                 192, 168, 1, 50,
             )])),
+            egress_guard: false,
+        }
+    }
+
+    fn guarded(dhcp: DhcpMode, capture: CaptureMode) -> Rules {
+        Rules {
+            capture,
+            egress_guard: true,
+            ..rules(dhcp)
         }
     }
 
@@ -646,6 +675,148 @@ mod tests {
         assert_eq!(
             r.classify(Layer::Network, &tcp(CLIENT, [192, 168, 137, 50], 80), all),
             Action::Drop(Reason::BlockedDestination)
+        );
+    }
+
+    const UPSTREAM_PC: [u8; 4] = [192, 168, 1, 50];
+
+    #[test]
+    fn packets_that_neither_come_from_nor_go_to_the_hotspot_are_egress_with_the_guard() {
+        for dhcp in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            let r = guarded(dhcp, CaptureMode::Forward);
+            for layer in [Layer::Forward, Layer::Network] {
+                // What ICS sends upstream for a client: the PC's address as source.
+                assert_eq!(
+                    r.classify(
+                        layer,
+                        &udp(UPSTREAM_PC, [57, 144, 192, 192], 443, b"quic"),
+                        |_| false
+                    ),
+                    Action::Egress,
+                    "{dhcp:?} {layer:?}"
+                );
+                assert_eq!(
+                    r.classify(layer, &tcp(UPSTREAM_PC, [57, 144, 192, 192], 443), |_| {
+                        false
+                    }),
+                    Action::Egress
+                );
+                // Whatever the source, a spoofed one too; no lease is asked.
+                assert_eq!(
+                    r.classify(layer, &udp([10, 9, 8, 7], [8, 8, 8, 8], 53, b"q"), |_| {
+                        false
+                    }),
+                    Action::Egress
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_guard_such_packets_are_a_bad_source_as_before() {
+        let r = forward_rules(DhcpMode::Tetherlink);
+        assert_eq!(
+            r.classify(
+                Layer::Forward,
+                &udp(UPSTREAM_PC, [57, 144, 192, 192], 443, b"quic"),
+                all
+            ),
+            Action::Drop(Reason::BadSource)
+        );
+    }
+
+    #[test]
+    fn the_guard_leaves_every_other_decision_alone() {
+        let remote = [93, 184, 216, 34];
+        for dhcp in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            for capture in [CaptureMode::Local, CaptureMode::Forward] {
+                let on = guarded(dhcp, capture);
+                let off = Rules {
+                    capture,
+                    ..rules(dhcp)
+                };
+                let leased = |ip: Ipv4Addr| ip == Ipv4Addr::from(CLIENT);
+                let dhcp_discover = udp([0, 0, 0, 0], [255, 255, 255, 255], 67, &[1; 240]);
+                let mut fragment = tcp(CLIENT, [198, 51, 100, 7], 443);
+                fragment[6] = 0x20;
+                let mut gre = udp(UPSTREAM_PC, remote, 443, b"x");
+                gre[9] = 47;
+                let cases = [
+                    tcp(CLIENT, [198, 51, 100, 7], 443),
+                    udp(CLIENT, [198, 51, 100, 7], 443, b"x"),
+                    udp(CLIENT, [203, 0, 113, 8], 53, b"q"),
+                    icmp(CLIENT, [198, 51, 100, 7]),
+                    tcp(CLIENT, [192, 168, 137, 1], 8080),
+                    tcp([192, 168, 137, 99], [198, 51, 100, 7], 443),
+                    tcp([192, 168, 137, 1], [198, 51, 100, 7], 443),
+                    // Foreign replies and the PC's own answers to clients.
+                    tcp(remote, CLIENT, 40001),
+                    udp(remote, CLIENT, 40001, b"r"),
+                    udp([192, 168, 137, 1], CLIENT, 53, b"a"),
+                    udp([192, 168, 137, 1], [192, 168, 137, 255], 1900, b"x"),
+                    dhcp_discover,
+                    udp(CLIENT, [192, 168, 137, 1], 67, &[1; 240]),
+                    fragment,
+                    // Not TCP or UDP: never captured by the guard, never egress.
+                    icmp(UPSTREAM_PC, remote),
+                    gre,
+                ];
+                for (i, packet) in cases.iter().enumerate() {
+                    for layer in [Layer::Network, Layer::Forward] {
+                        let expected = off.classify(layer, packet, leased);
+                        let got = on.classify(layer, packet, leased);
+                        assert_ne!(got, Action::Egress, "case {i}");
+                        assert_eq!(got, expected, "case {i} {dhcp:?} {capture:?} {layer:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_replies_stay_foreign_replies_with_the_guard() {
+        let r = guarded(DhcpMode::Tetherlink, CaptureMode::Forward);
+        let remote = [93, 184, 216, 34];
+        // ICS delivering the server's reply to a client: addressed to the subnet.
+        assert_eq!(
+            r.classify(Layer::Forward, &udp(remote, CLIENT, 40001, b"r"), all),
+            Action::Drop(Reason::ForeignReply)
+        );
+        assert_eq!(
+            r.classify(Layer::Forward, &tcp(remote, CLIENT, 40001), all),
+            Action::Drop(Reason::ForeignReply)
+        );
+    }
+
+    #[test]
+    fn client_packets_are_never_egress() {
+        let r = guarded(DhcpMode::Windows, CaptureMode::Forward);
+        assert_eq!(
+            r.classify(Layer::Forward, &tcp(CLIENT, [198, 51, 100, 7], 443), all),
+            Action::Stack(Kind::Tcp)
+        );
+        assert_eq!(
+            r.classify(
+                Layer::Forward,
+                &udp(CLIENT, [198, 51, 100, 7], 443, b"x"),
+                all
+            ),
+            Action::Udp
+        );
+        // Client to client or to the PC is policy, not egress.
+        assert_eq!(
+            r.classify(Layer::Forward, &tcp(CLIENT, [192, 168, 137, 50], 80), all),
+            Action::Drop(Reason::BlockedDestination)
+        );
+    }
+
+    #[test]
+    fn a_dhcp_request_without_an_address_is_not_egress() {
+        let r = guarded(DhcpMode::Tetherlink, CaptureMode::Forward);
+        let discover = udp([0, 0, 0, 0], [255, 255, 255, 255], 67, &[1; 240]);
+        assert_eq!(
+            r.classify(Layer::Network, &discover, |_| false),
+            Action::Dhcp
         );
     }
 }

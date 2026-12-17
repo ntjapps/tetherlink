@@ -69,6 +69,18 @@ tune = true
 #   setting. Devices get an address and DNS answers, but on many systems no
 #   internet traffic is captured, so they have no internet access.
 mode = "forward"
+# Windows' Mobile Hotspot (hotspot.method = "mobile-hotspot") turns Internet
+# Connection Sharing on, and its NAT sends its own copy of every client packet
+# upstream next to the one tetherlink relays: servers then see two connections
+# (two source ports) and QUIC/HTTP3 apps such as Instagram fail to load.
+# true (default): tetherlink keeps those copies from leaving this PC. Only
+#   packets with neither address in the hotspot subnet and a TTL other than this
+#   PC's default are looked at, and only those matching a client packet seen a
+#   moment ago are dropped; anything else is put back unchanged. Needs
+#   mode = "forward". Not covered: a client whose packets still carry the same TTL
+#   as this PC's default after being forwarded.
+# false: capture exactly the packets listed above and nothing else.
+block_ics_copies = true
 
 [udp]
 # A relayed UDP flow with no traffic in either direction for this long is closed
