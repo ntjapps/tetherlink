@@ -48,19 +48,65 @@ pub enum Layer {
     Forward,
 }
 
-/// A packet captured from a client.
+/// The `WINDIVERT_ADDRESS` (WinDivert 2.2, 80 bytes) a packet was captured
+/// with, exactly as the driver filled it in: direction, interface indexes,
+/// checksum flags and all. Re-injecting a packet with it puts the packet back
+/// on its way as if it had never been captured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RawAddress(pub [u8; 80]);
+
+impl std::fmt::Debug for RawAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RawAddress(flags={:#x})",
+            u32::from_ne_bytes([self.0[8], self.0[9], self.0[10], self.0[11],])
+        )
+    }
+}
+
+/// A packet captured from a client (or, with the egress guard, a packet that
+/// is on its way out of this PC without being a client's or the PC's own).
 #[derive(Debug)]
 pub struct Captured {
     pub layer: Layer,
     pub packet: Vec<u8>,
+    /// What the driver captured the packet with; `None` for packets that did
+    /// not come from the driver (tests).
+    pub address: Option<RawAddress>,
 }
 
-/// A packet to inject toward a client.
+/// A packet to inject: toward a client, or (with `address`) back where a
+/// captured packet was going.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub struct Outgoing {
     pub layer: Layer,
     pub packet: Vec<u8>,
+    /// `None`: an outbound packet toward a client (the address is built for
+    /// the layer). `Some`: injected with exactly this address, for a packet
+    /// that is passed on unchanged.
+    pub address: Option<RawAddress>,
+}
+
+impl Outgoing {
+    /// A packet toward a client.
+    pub fn new(layer: Layer, packet: Vec<u8>) -> Self {
+        Self {
+            layer,
+            packet,
+            address: None,
+        }
+    }
+
+    /// A captured packet put back unchanged, with the address it had.
+    pub fn pass_through(layer: Layer, packet: Vec<u8>, address: Option<RawAddress>) -> Self {
+        Self {
+            layer,
+            packet,
+            address,
+        }
+    }
 }
 
 /// The WinDivert filters of a session: one per capture handle.
@@ -73,12 +119,43 @@ pub struct Filters {
 }
 
 impl Filters {
-    pub fn new(mode: CaptureMode, if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> Self {
+    /// `egress_ttl` turns the egress guard on: `Some(ttl)` with the PC's default
+    /// IPv4 TTL (see [`capture_filter`] and [`forward_filter`]), `None` leaves
+    /// the filters as they were before the guard.
+    pub fn new(
+        mode: CaptureMode,
+        if_index: u32,
+        subnet: Subnet,
+        dhcp: DhcpMode,
+        egress_ttl: Option<u8>,
+    ) -> Self {
         Self {
-            network: capture_filter(if_index, subnet, dhcp),
-            forward: (mode == CaptureMode::Forward).then(|| forward_filter(subnet)),
+            network: capture_filter(if_index, subnet, dhcp, egress_ttl),
+            forward: (mode == CaptureMode::Forward).then(|| forward_filter(subnet, egress_ttl)),
         }
     }
+}
+
+/// The egress guard's clause, shared by both filters: a TCP or UDP packet
+/// with neither address in the hotspot subnet (so not a client's packet, nor
+/// one addressed to a client), not multicast or broadcast, and whose TTL is
+/// not `ttl`.
+///
+/// Internet Connection Sharing's NAT (on with Windows' Mobile Hotspot) still
+/// gets its own copy of every client packet and sends it upstream next to the
+/// one tetherlink relays. That copy has the PC as its source and keeps the
+/// client's TTL (64 or 63 for phones), while the PC's own packets, tetherlink's
+/// relay sockets included, leave with the PC's default TTL. The TTL test is
+/// what keeps all of the PC's own traffic out of the capture in the kernel;
+/// what is captured is judged by the relay (see `relay::ics`).
+fn egress_clause(subnet: Subnet, ttl: u8) -> String {
+    let (first, last) = (subnet.network(), subnet.broadcast());
+    format!(
+        "(tcp or udp) and (ip.SrcAddr < {first} or ip.SrcAddr > {last}) and \
+         (ip.DstAddr < {first} or ip.DstAddr > {last}) and ip.TTL != {ttl} and \
+         ip.DstAddr < {multicast}",
+        multicast = Ipv4Addr::new(224, 0, 0, 0)
+    )
 }
 
 /// The network-layer filter. Two kinds of IPv4 packet are taken:
@@ -103,9 +180,18 @@ impl Filters {
 /// ports 67 and 68 are left alone in both directions so that Windows' own
 /// sharing service can run the DHCP exchange.
 ///
+/// With the egress guard (`egress_ttl` is `Some`) a third kind is taken:
+/// outbound TCP and UDP packets that are neither from nor to the hotspot
+/// subnet and whose TTL is not the PC's default (see [`egress_clause`]).
+///
 /// IPv6 is not captured, so Windows handles it as it normally would and does
 /// not forward it: clients fall back to IPv4.
-pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
+pub fn capture_filter(
+    if_index: u32,
+    subnet: Subnet,
+    dhcp: DhcpMode,
+    egress_ttl: Option<u8>,
+) -> String {
     let (first, last) = (subnet.network(), subnet.broadcast());
     let from_clients = match dhcp {
         DhcpMode::Tetherlink => format!(
@@ -125,9 +211,17 @@ pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
              (udp? udp.SrcPort != 67 and udp.DstPort != 68: true)"
         ),
     };
+    let egress = egress_ttl
+        .map(|ttl| {
+            format!(
+                " or (outbound and loopback == 0 and {})",
+                egress_clause(subnet, ttl)
+            )
+        })
+        .unwrap_or_default();
     format!(
         "ip and ((inbound and ifIdx == {if_index} and (tcp or udp or icmp) and {from_clients}) \
-         or (outbound and loopback == 0 and {to_clients}))"
+         or (outbound and loopback == 0 and {to_clients}){egress})"
     )
 }
 
@@ -149,12 +243,20 @@ pub fn capture_filter(if_index: u32, subnet: Subnet, dhcp: DhcpMode) -> String {
 /// on), and they then pass this layer on their way to the upstream. They are
 /// the PC's traffic, not a client's, so they are left alone; taking them
 /// broke the PC's own internet while tetherlink ran.
-pub fn forward_filter(subnet: Subnet) -> String {
+///
+/// With the egress guard (`egress_ttl` is `Some`) the packets that Internet
+/// Connection Sharing's NAT forwards on for the clients are taken as well:
+/// TCP and UDP with neither address in the subnet and a TTL other than the
+/// PC's default (see [`egress_clause`]).
+pub fn forward_filter(subnet: Subnet, egress_ttl: Option<u8>) -> String {
     let (first, last, gateway) = (subnet.network(), subnet.broadcast(), subnet.gateway());
+    let egress = egress_ttl
+        .map(|ttl| format!(" or ({})", egress_clause(subnet, ttl)))
+        .unwrap_or_default();
     format!(
         "ip and ip.SrcAddr != {gateway} and ip.DstAddr != {gateway} and \
          ((ip.SrcAddr >= {first} and ip.SrcAddr <= {last}) or \
-         (ip.DstAddr >= {first} and ip.DstAddr <= {last}))"
+         (ip.DstAddr >= {first} and ip.DstAddr <= {last}){egress})"
     )
 }
 
@@ -274,6 +376,18 @@ mod win {
                 reserved2: 0,
                 data: [0; 64],
             }
+        }
+
+        /// The address as the driver filled it in, kept byte for byte.
+        fn to_raw(self) -> RawAddress {
+            // SAFETY: `Address` is 80 bytes of plain integers without padding
+            // (asserted above), so every bit pattern is a valid `[u8; 80]`.
+            RawAddress(unsafe { std::mem::transmute::<Address, [u8; 80]>(self) })
+        }
+
+        fn from_raw(raw: RawAddress) -> Self {
+            // SAFETY: as above, and every bit pattern is a valid `Address`.
+            unsafe { std::mem::transmute::<[u8; 80], Address>(raw.0) }
         }
 
         /// An address for injecting a packet toward the clients. The checksum
@@ -511,10 +625,7 @@ mod win {
             // and ends. If the channel is full it is busy and sees the flag
             // on its next packet.
             if let Some(wake) = self.wake.take() {
-                let _ = wake.try_send(Outgoing {
-                    layer: Layer::Network,
-                    packet: Vec::new(),
-                });
+                let _ = wake.try_send(Outgoing::new(Layer::Network, Vec::new()));
             }
             if let Some(thread) = self.send_thread.take() {
                 let _ = thread.join();
@@ -626,6 +737,7 @@ mod win {
             let captured = Captured {
                 layer,
                 packet: buffer[..received as usize].to_vec(),
+                address: Some(address.to_raw()),
             };
             match tx.try_send(captured) {
                 Ok(()) => {}
@@ -651,14 +763,23 @@ mod win {
     ) {
         let network = Address::outbound(Layer::Network, hotspot_if);
         let forward = Address::outbound(Layer::Forward, hotspot_if);
-        while let Some(Outgoing { layer, packet }) = rx.blocking_recv() {
+        while let Some(Outgoing {
+            layer,
+            packet,
+            address,
+        }) = rx.blocking_recv()
+        {
             if handles.closing.load(Ordering::SeqCst) {
                 return;
             }
             let handle = handles.handle(layer);
-            let address = match layer {
-                Layer::Forward if handles.forward.is_some() => &forward,
-                _ => &network,
+            // A packet passed on unchanged keeps the address it was captured
+            // with; the others are injected toward the hotspot's clients.
+            let passed_on = address.map(Address::from_raw);
+            let address = match (&passed_on, layer) {
+                (Some(original), _) => original,
+                (None, Layer::Forward) if handles.forward.is_some() => &forward,
+                (None, _) => &network,
             };
             tracing::trace!(
                 "to client ({layer:?} layer) {}",
@@ -708,6 +829,25 @@ mod win {
         }
 
         #[test]
+        fn a_raw_address_round_trips_byte_for_byte() {
+            let mut bytes = [0u8; 80];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = i as u8 ^ 0x5a;
+            }
+            let address = Address::from_raw(RawAddress(bytes));
+            assert_eq!(
+                address.timestamp,
+                i64::from_ne_bytes(bytes[..8].try_into().unwrap())
+            );
+            assert_eq!(
+                address.flags,
+                u32::from_ne_bytes(bytes[8..12].try_into().unwrap())
+            );
+            assert_eq!(address.data[..], bytes[16..]);
+            assert_eq!(address.to_raw(), RawAddress(bytes));
+        }
+
+        #[test]
         fn forward_injection_names_the_hotspot_interface() {
             let address = Address::outbound(Layer::Forward, 0x0102_0304);
             // Layer 1 (network forward), outbound, checksums valid.
@@ -745,7 +885,7 @@ mod tests {
     #[test]
     fn tetherlink_mode_filter_captures_clients_address_less_dhcp_and_windows_replies() {
         assert_eq!(
-            capture_filter(5, subnet(), DhcpMode::Tetherlink),
+            capture_filter(5, subnet(), DhcpMode::Tetherlink, None),
             "ip and ((inbound and ifIdx == 5 and (tcp or udp or icmp) and \
              ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
              (udp and udp.DstPort == 67 and ip.SrcAddr == 0.0.0.0))) or \
@@ -756,7 +896,7 @@ mod tests {
 
     #[test]
     fn windows_mode_filter_leaves_dhcp_ports_alone_in_both_directions() {
-        let filter = capture_filter(12, subnet(), DhcpMode::Windows);
+        let filter = capture_filter(12, subnet(), DhcpMode::Windows, None);
         assert_eq!(
             filter,
             "ip and ((inbound and ifIdx == 12 and (tcp or udp or icmp) and \
@@ -772,7 +912,7 @@ mod tests {
     #[test]
     fn filter_follows_the_configured_subnet() {
         let subnet = Subnet::parse("10.20.0.0/16").unwrap();
-        let filter = capture_filter(3, subnet, DhcpMode::Tetherlink);
+        let filter = capture_filter(3, subnet, DhcpMode::Tetherlink, None);
         assert!(filter.contains("ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255"));
         assert!(filter.contains("ip.DstAddr >= 10.20.0.0 and ip.DstAddr <= 10.20.255.255"));
         assert!(filter.starts_with("ip and ((inbound and ifIdx == 3 and "));
@@ -781,28 +921,34 @@ mod tests {
     #[test]
     fn outbound_packets_to_clients_are_captured_but_not_loopback() {
         for dhcp in [DhcpMode::Tetherlink, DhcpMode::Windows] {
-            let filter = capture_filter(5, subnet(), dhcp);
+            let filter = capture_filter(5, subnet(), dhcp, None);
             assert!(filter.contains("outbound and loopback == 0 and ip.DstAddr"));
         }
     }
 
     #[test]
     fn local_mode_has_only_the_network_layer_filter() {
-        let filters = Filters::new(CaptureMode::Local, 5, subnet(), DhcpMode::Tetherlink);
+        let filters = Filters::new(CaptureMode::Local, 5, subnet(), DhcpMode::Tetherlink, None);
         assert_eq!(
             filters.network,
-            capture_filter(5, subnet(), DhcpMode::Tetherlink)
+            capture_filter(5, subnet(), DhcpMode::Tetherlink, None)
         );
         assert_eq!(filters.forward, None);
     }
 
     #[test]
     fn forward_mode_adds_a_subnet_filter_without_interface_or_protocol_tests() {
-        let filters = Filters::new(CaptureMode::Forward, 5, subnet(), DhcpMode::Tetherlink);
+        let filters = Filters::new(
+            CaptureMode::Forward,
+            5,
+            subnet(),
+            DhcpMode::Tetherlink,
+            None,
+        );
         // The network layer filter is the same as in local mode.
         assert_eq!(
             filters.network,
-            capture_filter(5, subnet(), DhcpMode::Tetherlink)
+            capture_filter(5, subnet(), DhcpMode::Tetherlink, None)
         );
         let forward = filters.forward.unwrap();
         assert_eq!(
@@ -822,11 +968,104 @@ mod tests {
     fn forward_filter_follows_the_configured_subnet() {
         let subnet = Subnet::parse("10.20.0.0/16").unwrap();
         assert_eq!(
-            forward_filter(subnet),
+            forward_filter(subnet, None),
             "ip and ip.SrcAddr != 10.20.0.1 and ip.DstAddr != 10.20.0.1 and \
              ((ip.SrcAddr >= 10.20.0.0 and ip.SrcAddr <= 10.20.255.255) or \
              (ip.DstAddr >= 10.20.0.0 and ip.DstAddr <= 10.20.255.255))"
         );
+    }
+
+    const EGRESS_FORWARD: &str = "(tcp or udp) and \
+         (ip.SrcAddr < 192.168.137.0 or ip.SrcAddr > 192.168.137.255) and \
+         (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and \
+         ip.TTL != 128 and ip.DstAddr < 224.0.0.0";
+
+    #[test]
+    fn the_guard_adds_one_egress_clause_to_the_forward_filter() {
+        assert_eq!(
+            forward_filter(subnet(), Some(128)),
+            format!(
+                "ip and ip.SrcAddr != 192.168.137.1 and ip.DstAddr != 192.168.137.1 and \
+                 ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
+                 (ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255) or \
+                 ({EGRESS_FORWARD}))"
+            )
+        );
+        // Without the guard the filter is the one from before.
+        assert!(!forward_filter(subnet(), None).contains("TTL"));
+    }
+
+    #[test]
+    fn the_guard_adds_one_outbound_egress_clause_to_the_network_filter() {
+        assert_eq!(
+            capture_filter(5, subnet(), DhcpMode::Tetherlink, Some(128)),
+            format!(
+                "ip and ((inbound and ifIdx == 5 and (tcp or udp or icmp) and \
+                 ((ip.SrcAddr >= 192.168.137.0 and ip.SrcAddr <= 192.168.137.255) or \
+                 (udp and udp.DstPort == 67 and ip.SrcAddr == 0.0.0.0))) or \
+                 (outbound and loopback == 0 and \
+                 ip.DstAddr >= 192.168.137.0 and ip.DstAddr <= 192.168.137.255) or \
+                 (outbound and loopback == 0 and {EGRESS_FORWARD}))"
+            )
+        );
+        for dhcp in [DhcpMode::Tetherlink, DhcpMode::Windows] {
+            let guarded = capture_filter(5, subnet(), dhcp, Some(128));
+            let plain = capture_filter(5, subnet(), dhcp, None);
+            assert!(
+                guarded.starts_with(plain.strip_suffix("))").unwrap()),
+                "{dhcp:?}"
+            );
+            assert!(!plain.contains("TTL"));
+            assert!(guarded.contains("(outbound and loopback == 0 and (tcp or udp) and"));
+        }
+    }
+
+    #[test]
+    fn the_egress_clause_uses_the_configured_subnet_and_ttl() {
+        let subnet = Subnet::parse("10.20.0.0/16").unwrap();
+        for filter in [
+            forward_filter(subnet, Some(64)),
+            capture_filter(3, subnet, DhcpMode::Windows, Some(64)),
+        ] {
+            assert!(
+                filter.contains("(ip.SrcAddr < 10.20.0.0 or ip.SrcAddr > 10.20.255.255) and "),
+                "{filter}"
+            );
+            assert!(
+                filter.contains("(ip.DstAddr < 10.20.0.0 or ip.DstAddr > 10.20.255.255) and "),
+                "{filter}"
+            );
+            assert!(
+                filter.contains("ip.TTL != 64 and ip.DstAddr < 224.0.0.0"),
+                "{filter}"
+            );
+            assert!(!filter.contains("TTL != 128"));
+        }
+    }
+
+    #[test]
+    fn filters_new_threads_the_ttl_into_both_filters_and_local_mode_has_no_forward_clause() {
+        let both = Filters::new(
+            CaptureMode::Forward,
+            5,
+            subnet(),
+            DhcpMode::Tetherlink,
+            Some(128),
+        );
+        assert_eq!(
+            both.network,
+            capture_filter(5, subnet(), DhcpMode::Tetherlink, Some(128))
+        );
+        assert_eq!(both.forward, Some(forward_filter(subnet(), Some(128))));
+        let local = Filters::new(
+            CaptureMode::Local,
+            5,
+            subnet(),
+            DhcpMode::Tetherlink,
+            Some(128),
+        );
+        assert_eq!(local.forward, None);
+        assert!(local.network.contains("ip.TTL != 128"));
     }
 
     #[test]
@@ -841,7 +1080,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_reports_unsupported() {
-        let filters = Filters::new(CaptureMode::Local, 1, subnet(), DhcpMode::Tetherlink);
+        let filters = Filters::new(CaptureMode::Local, 1, subnet(), DhcpMode::Tetherlink, None);
         assert!(open(&filters, 1).is_err());
     }
 }

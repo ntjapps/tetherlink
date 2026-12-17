@@ -90,10 +90,7 @@ impl AsyncWrite for StackDevice {
             }
             None => Layer::Network,
         };
-        let outgoing = Outgoing {
-            layer,
-            packet: buf.to_vec(),
-        };
+        let outgoing = Outgoing::new(layer, buf.to_vec());
         match self.to_clients.send_item(outgoing) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(_) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
