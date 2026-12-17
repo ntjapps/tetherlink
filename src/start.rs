@@ -26,7 +26,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use tokio::time::{sleep, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::{CaptureMode, Config, DhcpMode, HotspotMethod, Subnet},
@@ -329,7 +329,23 @@ async fn session(
     });
     let upstream = Upstream::new(share_from, initial, OwnAddrs::default(), Box::new(resolver));
     upstream.log_initial();
-    let filters = divert::Filters::new(cfg.capture.mode, adapter.if_index, subnet, cfg.dhcp.mode);
+    let egress_guard = cfg.capture.ics_guard();
+    let egress_ttl = egress_guard.then(netif::pc_default_ttl);
+    match egress_ttl {
+        Some(ttl) => info!(
+            ttl,
+            "egress guard on: Internet Connection Sharing's copies of the clients' packets \
+             are kept from leaving this PC"
+        ),
+        None => debug!("egress guard off"),
+    }
+    let filters = divert::Filters::new(
+        cfg.capture.mode,
+        adapter.if_index,
+        subnet,
+        cfg.dhcp.mode,
+        egress_ttl,
+    );
     let (wire, capture) = divert::open(&filters, adapter.if_index)?;
     let dns = Arc::new(Dns::new(upstream.clone()));
     info!(
@@ -347,6 +363,7 @@ async fn session(
             subnet,
             dhcp: cfg.dhcp.mode,
             capture: cfg.capture.mode,
+            egress_guard,
             udp_idle: Duration::from_secs(cfg.udp.idle_timeout_secs),
             upstream,
         },

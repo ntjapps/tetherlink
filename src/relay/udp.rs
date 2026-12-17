@@ -184,7 +184,7 @@ async fn run(
                 let layer = shared.rules.reply_layer(*from.ip());
                 for packet in packets {
                     shared.clients.record_down(*client.ip(), packet.len());
-                    if inject.send(Outgoing { layer, packet }).await.is_err() {
+                    if inject.send(Outgoing::new(layer, packet)).await.is_err() {
                         return;
                     }
                 }

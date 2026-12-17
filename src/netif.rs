@@ -10,7 +10,11 @@ use tracing::{debug, warn};
 use crate::config::Subnet;
 
 #[cfg(not(windows))]
+use other::default_ttl;
+#[cfg(not(windows))]
 pub use other::{ensure_elevated, ics_service_running, list_adapters, AddressGuard};
+#[cfg(windows)]
+use win::default_ttl;
 #[cfg(windows)]
 pub use win::{ensure_elevated, ics_service_running, list_adapters, AddressGuard};
 
@@ -26,6 +30,22 @@ const ADAPTER_FALLBACK_WINDOW: Duration = Duration::from_secs(3);
 /// With a Mobile Hotspot: how long to wait for the adapter to hold the
 /// gateway address before taking a Wi-Fi Direct adapter that does not.
 const ADDRESS_WINDOW: Duration = Duration::from_secs(8);
+
+/// The IPv4 TTL Windows starts its own packets with unless it is changed.
+const FALLBACK_TTL: u8 = 128;
+
+/// The PC's default IPv4 TTL (`dwDefaultTTL` of the IP statistics), which the
+/// packets of the PC's own sockets leave with; 128 if it cannot be read.
+pub fn pc_default_ttl() -> u8 {
+    ttl_or_fallback(default_ttl())
+}
+
+/// A TTL of 0 is not a usable default, and nothing above 255 fits a header.
+fn ttl_or_fallback(raw: Option<u32>) -> u8 {
+    raw.and_then(|ttl| u8::try_from(ttl).ok())
+        .filter(|ttl| *ttl > 0)
+        .unwrap_or(FALLBACK_TTL)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -236,9 +256,9 @@ mod win {
             NetworkManagement::{
                 IpHelper::{
                     CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry, GetAdaptersAddresses,
-                    InitializeUnicastIpAddressEntry, GAA_FLAG_SKIP_ANYCAST,
+                    GetIpStatisticsEx, InitializeUnicastIpAddressEntry, GAA_FLAG_SKIP_ANYCAST,
                     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-                    IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_UNICASTIPADDRESS_ROW,
+                    IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IPSTATS_LH, MIB_UNICASTIPADDRESS_ROW,
                 },
                 Ndis::{IfOperStatusUp, NET_LUID_LH},
             },
@@ -255,6 +275,14 @@ mod win {
     };
 
     use super::AdapterInfo;
+
+    /// `dwDefaultTTL` of the IPv4 statistics, if they can be read.
+    pub fn default_ttl() -> Option<u32> {
+        let mut stats = MIB_IPSTATS_LH::default();
+        // SAFETY: `stats` is a valid, writable MIB_IPSTATS_LH for the call.
+        let error = unsafe { GetIpStatisticsEx(&mut stats, u32::from(AF_INET.0)) };
+        (error == 0).then_some(stats.dwDefaultTTL)
+    }
 
     pub fn ensure_elevated() -> Result<()> {
         // SAFETY: takes no arguments and only inspects the current token.
@@ -467,6 +495,10 @@ mod other {
 
     use super::AdapterInfo;
 
+    pub fn default_ttl() -> Option<u32> {
+        None
+    }
+
     pub fn ensure_elevated() -> Result<()> {
         bail!("tetherlink runs on Windows only")
     }
@@ -492,6 +524,19 @@ mod other {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pc_ttl_falls_back_to_128_when_unreadable_or_unusable() {
+        assert_eq!(ttl_or_fallback(Some(64)), 64);
+        assert_eq!(ttl_or_fallback(Some(128)), 128);
+        assert_eq!(ttl_or_fallback(Some(255)), 255);
+        assert_eq!(ttl_or_fallback(None), 128);
+        assert_eq!(ttl_or_fallback(Some(0)), 128);
+        assert_eq!(ttl_or_fallback(Some(256)), 128);
+        // No Windows API to ask on other platforms.
+        #[cfg(not(windows))]
+        assert_eq!(pc_default_ttl(), 128);
+    }
 
     fn adapter(if_index: u32, desc: &str, up: bool) -> AdapterInfo {
         AdapterInfo {
