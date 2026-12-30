@@ -460,8 +460,9 @@ already running, the second one says so instead of starting.
 
 ## Building
 
-Builds run on GitHub Actions (`Build (Windows)` workflow, started manually).
-Locally on Windows:
+The main build runs on GitHub Actions with GitHub-hosted runners (`Build
+(Windows)` workflow, started manually), and releases come from there. CircleCI
+is the second option, see below. Locally on Windows:
 
 ```
 cargo build --release --target x86_64-pc-windows-msvc
@@ -473,13 +474,12 @@ building on Windows (the resource compiler from the Windows SDK is needed;
 without it the build warns and the GUI is built without the manifest, so it
 does not ask for administrator rights itself).
 
-CircleCI (`.circleci/config.yml`) can run the same Windows checks and build
-the same zip. It is manual-only, because minutes cost money: in the CircleCI
-web app, open the project, choose **Trigger Pipeline** and the branch, add the
-parameter `target` = `windows`, then **Run Pipeline** (a tag is started
-through the CircleCI API). It costs an estimated 800 credits a run (not
-measured). The zip is a job artifact and, like the log, public. Releases still
-come from GitHub.
+CircleCI (`.circleci/config.yml`), the second option, runs the same Windows
+checks and builds the same zip. It is manual-only, because minutes cost money:
+in the CircleCI web app, open the project, choose **Trigger Pipeline** and the
+branch, add the parameter `target` = `windows`, then **Run Pipeline** (a tag is
+started through the CircleCI API). It costs an estimated 800 credits a run (not
+measured). The zip is a job artifact and, like the log, public.
 
 ## License
 
