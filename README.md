@@ -473,6 +473,14 @@ building on Windows (the resource compiler from the Windows SDK is needed;
 without it the build warns and the GUI is built without the manifest, so it
 does not ask for administrator rights itself).
 
+CircleCI (`.circleci/config.yml`) can run the same Windows checks and build
+the same zip. It is manual-only, because minutes cost money: in the CircleCI
+web app, open the project, choose **Trigger Pipeline** and the branch, add the
+parameter `target` = `windows`, then **Run Pipeline** (a tag is started
+through the CircleCI API). It costs an estimated 800 credits a run (not
+measured). The zip is a job artifact and, like the log, public. Releases still
+come from GitHub.
+
 ## License
 
 Apache-2.0. Release packages bundle WinDivert, see
