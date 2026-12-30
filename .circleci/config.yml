@@ -109,9 +109,12 @@ jobs:
       - store_artifacts:
           path: artifacts
 
+# A run on a tag gets the job only because of the tag filter. A pushed tag still runs nothing: target is "none" then, and the
+# workflow does not match.
 workflows:
   windows:
     when:
       equal: ["windows", << pipeline.parameters.target >>]
     jobs:
-      - windows
+      - windows:
+          filters: {tags: {only: /.*/}}
