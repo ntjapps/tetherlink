@@ -1,0 +1,120 @@
+# Windows only; releases stay with .github/workflows/build-windows.yml.
+# Manual only, because minutes cost money: nothing runs on a push or on a schedule (target is "none" then, and no workflow matches).
+# Start it in the CircleCI web app: the project > Trigger Pipeline > choose the branch > Add +, parameter "target" = windows
+# > Run Pipeline. A tag is started through the CircleCI API.
+# Credits, estimated, not measured: about 20 min x 40 = 800. The Free plan has 30,000 a month in total and stops a job after
+# 1 hour. Logs and artifacts are public, as this repository is. The zip and its checksum are job artifacts; nothing is released.
+version: 2.1
+
+parameters:
+  target:
+    type: enum
+    enum: ["none", "windows"]
+    default: "none"
+
+jobs:
+  windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: powershell.exe -ExecutionPolicy Bypass
+    environment:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-pc-windows-msvc
+      WINDIVERT_VERSION: "2.2.2"
+      WINDIVERT_ZIP: WinDivert-2.2.2-A.zip
+      WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+    steps:
+      # The checkout keeps the .git folder, which build.rs reads for the commit hash (GITHUB_SHA is the fallback).
+      - checkout
+      - run:
+          name: Install Rust
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable --component "clippy,rustfmt"
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+            & "$env:USERPROFILE\.cargo\bin\rustc.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "rustc does not run" }
+      - run:
+          name: Format check
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            cargo fmt --all -- --check
+            if ($LASTEXITCODE -ne 0) { throw "the format check failed" }
+      - run:
+          name: Clippy
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo clippy --locked --all-targets --target $env:TARGET -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
+      - run:
+          name: Test
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo test --locked --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+      - run:
+          name: Build release
+          no_output_timeout: 20m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo build --locked --release --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "the release build failed" }
+            # build.rs only warns when the image has no resource compiler; the GUI would then never ask for administrator rights.
+            $gui = "target/$env:TARGET/release/tetherlink-gui.exe"
+            if (-not (Select-String -Path $gui -Pattern 'requireAdministrator' -SimpleMatch -Quiet)) { throw "tetherlink-gui.exe has no elevation manifest" }
+      - run:
+          name: Fetch WinDivert (official signed release, checksum-verified)
+          no_output_timeout: 5m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            $url = "https://github.com/basil00/WinDivert/releases/download/v$env:WINDIVERT_VERSION/$env:WINDIVERT_ZIP"
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile windivert.zip
+            $hash = (Get-FileHash windivert.zip -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $env:WINDIVERT_SHA256) { throw "WinDivert checksum mismatch: $hash" }
+            Expand-Archive windivert.zip -DestinationPath windivert
+      - run:
+          name: Package
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $metadata = cargo metadata --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+            $ver = ($metadata | ConvertFrom-Json).packages[0].version
+            $name = "tetherlink-$ver-windows-x64"
+            $dir = "dist/$name"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $wd = "windivert/WinDivert-$env:WINDIVERT_VERSION-A"
+            Copy-Item "target/$env:TARGET/release/tetherlink.exe", "target/$env:TARGET/release/tetherlink-gui.exe" $dir
+            Copy-Item "$wd/x64/WinDivert.dll", "$wd/x64/WinDivert64.sys" $dir
+            Copy-Item "$wd/LICENSE" "$dir/WinDivert-LICENSE"
+            Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md, config.example.toml $dir
+            Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip"
+            (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" |
+              Out-File -Encoding ascii "dist/$name.zip.sha256"
+            New-Item -ItemType Directory -Force artifacts | Out-Null
+            Copy-Item "dist/$name.zip", "dist/$name.zip.sha256" artifacts
+      - store_artifacts:
+          path: artifacts
+
+# A run on a tag gets the job only because of the tag filter. A pushed tag still runs nothing: target is "none" then, and the
+# workflow does not match.
+workflows:
+  windows:
+    when:
+      equal: ["windows", << pipeline.parameters.target >>]
+    jobs:
+      - windows:
+          filters: {tags: {only: /.*/}}
