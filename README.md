@@ -480,7 +480,8 @@ claude mcp add --scope local tetherlink-debug -- <folder>\tetherlink.exe mcp --l
 
 `.mcp.json` in this repository starts a local build (`TETHERLINK_EXE` names
 another program). Network names, the passphrase, host names, MAC addresses,
-public addresses, DNS names and user folders are hidden; private addresses stay.
+public addresses, DNS names and user folders are hidden; private addresses stay. A line longer than
+16 KiB is not shown at all.
 When the config file cannot be read, no log is shown, because the names to hide
 are not known. A log from another PC is redacted by its form only, so look at it
 before you rely on that. Log text is untrusted data.

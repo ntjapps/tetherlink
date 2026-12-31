@@ -18,7 +18,7 @@ const SAFE_QUOTED: [&str; 7] = [
 ];
 
 /// `key=value` fields of log lines whose value is a name. The value ends at the
-/// next field or, for `name=` of a DNS question, at the next space.
+/// next field.
 const FIELDS: [&str; 6] = [
     "ssid=",
     "hostname=",
@@ -159,14 +159,9 @@ fn hide_field(text: &str, field: &str) -> String {
             continue;
         }
         let value = &text[start..];
-        let length = if field == "name=" {
-            value.find(' ').unwrap_or(value.len())
-        } else {
-            next_field(value)
-        };
         out.push_str(&text[done..start]);
         out.push_str(HIDDEN);
-        done = start + length;
+        done = start + next_field(value);
     }
     out.push_str(&text[done..]);
     out
@@ -319,6 +314,8 @@ fn hide_user_folders(text: &str) -> String {
         if start < done {
             continue;
         }
+        // `{:?}` doubles the backslashes: the name begins after all of them.
+        let start = text.len() - text[start..].trim_start_matches(['\\', '/']).len();
         let name = &text[start..];
         let length = name.find(['\\', '/', '"']).unwrap_or(name.len());
         out.push_str(&text[done..start]);
@@ -394,10 +391,27 @@ mod tests {
                 "private.example",
             ),
             (r"reading C:\Users\Anna Example\tetherlink.toml", "Anna"),
+            (r"reading C:\\Users\\Anna Example\\tetherlink.toml", "Anna"),
+            (
+                "hotspot adapter found if_index=7 name=Anna Kitchen Adapter 7 description=Acme Card",
+                "Kitchen",
+            ),
         ] {
             let shown = redact(line, &[]);
             assert!(!shown.contains(leak), "{line:?} became {shown:?}");
         }
+    }
+
+    #[test]
+    fn a_field_after_a_name_and_the_rest_of_an_escaped_path_stay() {
+        assert_eq!(
+            redact("DNS query name=private.example.com type=A", &[]),
+            "DNS query name=[hidden] type=A"
+        );
+        assert_eq!(
+            redact(r"C:\\Users\\Anna\\x and /home//anna/y", &[]),
+            r"C:\\Users\\[user]\\x and /home//[user]/y"
+        );
     }
 
     #[test]

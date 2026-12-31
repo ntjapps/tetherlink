@@ -24,6 +24,9 @@ const MAX_CONFIG: u64 = 1 << 20;
 const MAX_LEASE_FILE: u64 = 4 << 20;
 const MAX_LOG: u64 = 32 << 20;
 const MAX_SHOWN_LINE: usize = 1000;
+/// Bytes of a log line that is still redacted.
+const MAX_LINE: usize = 16 << 10;
+const TOO_LONG: &str = "(line too long, not shown)";
 const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
 const NO_LOGS: &str = "no folder for logs: start the server with --logs <folder> and save the log \
                        there (Copy all in the window, or the console output of tetherlink start)";
@@ -313,10 +316,16 @@ impl Tools {
                 continue;
             }
             // Filtered after redaction, so that `contains` cannot probe for what is hidden.
-            let shown: String = redact(&plain, &exact)
-                .chars()
-                .take(MAX_SHOWN_LINE)
-                .collect();
+            // A longer line is not cut, which could leave half a secret, and
+            // redacting it can take minutes.
+            let shown: String = if plain.len() > MAX_LINE {
+                TOO_LONG.to_owned()
+            } else {
+                redact(&plain, &exact)
+                    .chars()
+                    .take(MAX_SHOWN_LINE)
+                    .collect()
+            };
             if contains.is_some_and(|c| !shown.contains(c)) {
                 continue;
             }
@@ -713,6 +722,23 @@ mod tests {
             .collect();
         assert_eq!(numbers, [3, 5]);
         assert!(!warnings.to_string().contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_is_replaced_before_redaction() {
+        let folder = Folder::new("long-line");
+        // Redacted, this line alone would take longer than any test may run.
+        let long = "a -> b ".repeat(700_000);
+        let kept = format!("x{}", " y".repeat((MAX_LINE - 1) / 2));
+        let log = folder.write("logs/a.txt", format!("{long}\n{kept}\nlast\n"));
+        let (reply, failed) = call(&folder.tools(), "log_lines", json!({"path": log}));
+        assert!(!failed, "{reply}");
+        assert_eq!(reply["lines"][0]["text"], TOO_LONG);
+        assert!(reply["lines"][1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("x y y"));
+        assert_eq!(reply["lines"][2]["text"], "last");
     }
 
     #[test]
