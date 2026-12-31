@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "tetherlink-debug": {
+      "type": "stdio",
+      "command": "${TETHERLINK_EXE:-target/release/tetherlink}",
+      "args": ["mcp"]
+    }
+  }
+}
