@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use tetherlink::{clients, config, start};
+use tetherlink::{clients, config, mcp, start};
 
 #[derive(Parser)]
 #[command(name = "tetherlink", version = version_text(), about)]
@@ -34,6 +34,12 @@ enum Command {
     Probe,
     /// Validate the config file and print it
     CheckConfig,
+    /// Serve read-only debugging tools to an MCP client over stdio
+    Mcp {
+        /// Folder with saved logs that may be read (repeatable)
+        #[arg(long = "logs", value_name = "DIR")]
+        logs: Vec<PathBuf>,
+    },
 }
 
 /// `--version` shows what the GUI footer shows (`v0.4.1 (abc1234)`, or just
@@ -56,15 +62,20 @@ fn config_path(arg: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let logging = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    );
+    // Standard output is the protocol of `mcp`: nothing else may go there.
+    if matches!(cli.command, Command::Mcp { .. }) {
+        logging.with_writer(std::io::stderr).with_ansi(false).init();
+    } else {
+        logging.init();
+    }
+
     let config = config_path(cli.config)?;
     match cli.command {
+        Command::Mcp { logs } => mcp::run(config, logs),
         Command::CheckConfig => {
             let cfg = config::Config::load(&config)?;
             println!("{cfg:#?}");
