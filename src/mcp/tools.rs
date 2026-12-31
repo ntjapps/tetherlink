@@ -76,7 +76,8 @@ impl Tools {
     /// Never the parser's message: it quotes values.
     fn load(&self) -> Loaded {
         let mut loaded = Loaded {
-            found: self.config.exists(),
+            // Path::exists() also says no when the folder may not be read; then the names to hide are unknown.
+            found: !matches!(self.config.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
             parsed: None,
             accepted: false,
             error: Some("cannot be read".into()),
@@ -768,6 +769,23 @@ mod tests {
         let (data, failed) = call(&none, "log_lines", json!({ "path": outside }));
         assert!(failed);
         assert!(data["error"].as_str().unwrap().contains("--logs"));
+    }
+
+    /// Stands in for a folder that may not be read, which a test run as root cannot make.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_reached_is_not_a_missing_one() {
+        let folder = Folder::new("unreachable");
+        let log = folder.write("logs/a.log", LOG);
+        std::os::unix::fs::symlink("nowhere.toml", log.with_file_name("../tetherlink.toml"))
+            .unwrap();
+        let tools = folder.tools();
+        let (check, _) = call(&tools, "config_check", json!({}));
+        assert_eq!(check["config_found"], true);
+        assert_eq!(check["error"], "cannot be read");
+        let (data, failed) = call(&tools, "log_lines", json!({"path": log}));
+        assert!(failed, "{data}");
+        assert_clean(&data);
     }
 
     #[test]
