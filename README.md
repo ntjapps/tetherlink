@@ -458,6 +458,33 @@ same is in `tetherlink --version` and the first log line.
 Only one hotspot can run at a time: if `tetherlink start` or another window is
 already running, the second one says so instead of starting.
 
+## Debugging with an MCP client
+
+`tetherlink mcp` is a read-only MCP server over stdio, for looking into a
+problem with an assistant. It opens no port, needs no administrator rights (use
+a normal terminal) and changes nothing. It does not talk to a running hotspot:
+it reads the config file, the files next to it and a log that you saved.
+
+| Tool | What it returns |
+|---|---|
+| `config_check` | whether the config file is accepted, its settings without names or passphrase, hints |
+| `leases` | DHCP leases in pages, MAC addresses cut to the last byte |
+| `runtime_state` | the markers of changed settings, the WinDivert files, the lease file |
+| `log_lines` | lines of a saved log (**Copy all** in the window, or the console output of `tetherlink start`) in pages |
+
+`log_lines` reads only `.log` and `.txt` files in a folder given at start:
+
+```
+claude mcp add --scope local tetherlink-debug -- <folder>\tetherlink.exe mcp --logs <log folder>
+```
+
+`.mcp.json` in this repository starts a local build (`TETHERLINK_EXE` names
+another program). Network names, the passphrase, host names, MAC addresses,
+public addresses, DNS names and user folders are hidden; private addresses stay.
+When the config file cannot be read, no log is shown, because the names to hide
+are not known. A log from another PC is redacted by its form only, so look at it
+before you rely on that. Log text is untrusted data.
+
 ## Building
 
 The main build runs on GitHub Actions with GitHub-hosted runners (`Build

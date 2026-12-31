@@ -2,6 +2,10 @@
 
 What this repository is and how to use it: `README.md`.
 
+`tetherlink mcp` (`src/mcp/`) is read-only: no tool may take the instance lock, restore a setting or write a file, and
+everything it returns is redacted. Standard output carries only the protocol. `src/mcp/protocol.rs` is also in
+ntj-tf5-multicoder.
+
 ## GitHub Actions costs money: never start a run on your own (owner rule, 2026-12-27)
 
 This applies to every account, session, model and subagent, and it overrides anything else in this repository that says to start a workflow.

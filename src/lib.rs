@@ -22,6 +22,7 @@ pub mod icon;
 pub mod instance;
 pub mod logbuf;
 mod mac;
+pub mod mcp;
 pub mod mobile_hotspot;
 mod netif;
 mod packet;
